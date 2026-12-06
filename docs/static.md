@@ -54,7 +54,7 @@ neither is present (check `gtfs.has_calendar` first).
 
 ## Memory
 
-`stop_times.txt` is usually most of an archive. Since 0.2 it is not kept as one
+`stop_times.txt` is usually most of an archive. Unlike in 0.1.0, it is not kept as one
 `StopTime` object per row: each trip stores its stop ids (one shared string per
 distinct id) and an `array('i')` of sequence, arrival and departure. `stop_times()`
 builds the `StopTime` tuples when you ask for a trip.
