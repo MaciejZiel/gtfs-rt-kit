@@ -286,3 +286,24 @@ async def test_async_fetch_if_changed_and_max_bytes(vehicles_bytes: bytes) -> No
         assert calls[1].headers["If-None-Match"] == '"v1"'
         with pytest.raises(FeedFetchError, match="max_bytes"):
             await client.fetch_if_changed(URL)
+
+
+def test_304_refreshes_the_stored_validators(vehicles_bytes: bytes) -> None:
+    handler, calls = sequence(
+        httpx.Response(200, content=vehicles_bytes, headers={"ETag": '"v1"'}),
+        httpx.Response(304, headers={"ETag": '"v2"'}),
+        httpx.Response(304),
+    )
+    client = sync_client(handler, [])
+    first = client.fetch_if_changed(URL)
+    assert client.fetch_if_changed(URL) is first
+    assert client.fetch_if_changed(URL) is first
+    assert calls[2].headers["If-None-Match"] == '"v2"'
+
+
+def test_too_large_error_keeps_the_real_status(vehicles_bytes: bytes) -> None:
+    handler, _ = sequence(httpx.Response(203, content=vehicles_bytes))
+    client = sync_client(handler, [], max_bytes=10)
+    with pytest.raises(FeedFetchError) as info:
+        client.fetch(URL)
+    assert info.value.status_code == 203

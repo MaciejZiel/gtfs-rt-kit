@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from types import TracebackType
 
@@ -57,9 +57,11 @@ def _check_max_bytes(max_bytes: int | None) -> int | None:
     return max_bytes
 
 
-def _too_large(url: str, max_bytes: int) -> FeedFetchError:
+def _too_large(url: str, max_bytes: int, status_code: int) -> FeedFetchError:
     return FeedFetchError(
-        f"GET {url} returned more than max_bytes={max_bytes} bytes", url=url, status_code=200
+        f"GET {url} returned more than max_bytes={max_bytes} bytes",
+        url=url,
+        status_code=status_code,
     )
 
 
@@ -67,7 +69,7 @@ def _check_declared_length(url: str, response: httpx.Response, max_bytes: int | 
     """Fail before downloading when ``Content-Length`` already exceeds the limit."""
     length = response.headers.get("Content-Length", "")
     if max_bytes is not None and length.isdigit() and int(length) > max_bytes:
-        raise _too_large(url, max_bytes)
+        raise _too_large(url, max_bytes, response.status_code)
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +91,15 @@ class _Cached:
 
 
 def _remember(url: str, cache: dict[str, _Cached], reply: _Reply) -> Feed:
+    cached = cache.get(url)
+    if reply.status_code == 304 and cached is not None:
+        # A 304 may carry new validators (RFC 9111, section 4.3.4); keep the feed.
+        cache[url] = _Cached(
+            reply.headers.get("ETag") or cached.etag,
+            reply.headers.get("Last-Modified") or cached.last_modified,
+            cached.feed,
+        )
+        return cached.feed
     feed = parse_feed(reply.content)
     etag = reply.headers.get("ETag")
     last_modified = reply.headers.get("Last-Modified")
@@ -106,21 +117,21 @@ class _Reply:
     content: bytes
 
 
-def _read_limited(url: str, chunks: Iterator[bytes], max_bytes: int | None) -> bytes:
+def _read_limited(url: str, response: httpx.Response, max_bytes: int | None) -> bytes:
     body = bytearray()
-    for chunk in chunks:
+    for chunk in response.iter_bytes():
         body += chunk
         if max_bytes is not None and len(body) > max_bytes:
-            raise _too_large(url, max_bytes)
+            raise _too_large(url, max_bytes, response.status_code)
     return bytes(body)
 
 
-async def _aread_limited(url: str, chunks: AsyncIterator[bytes], max_bytes: int | None) -> bytes:
+async def _aread_limited(url: str, response: httpx.Response, max_bytes: int | None) -> bytes:
     body = bytearray()
-    async for chunk in chunks:
+    async for chunk in response.aiter_bytes():
         body += chunk
         if max_bytes is not None and len(body) > max_bytes:
-            raise _too_large(url, max_bytes)
+            raise _too_large(url, max_bytes, response.status_code)
     return bytes(body)
 
 
@@ -170,7 +181,7 @@ class GtfsRtClient:
                 with self._http.stream("GET", url, headers=headers) as response:
                     if response.is_success:
                         _check_declared_length(url, response, self.max_bytes)
-                        content = _read_limited(url, response.iter_bytes(), self.max_bytes)
+                        content = _read_limited(url, response, self.max_bytes)
                         return _Reply(response.status_code, response.headers, content)
                     if response.status_code == 304 and headers:
                         return _Reply(304, response.headers, b"")
@@ -203,8 +214,6 @@ class GtfsRtClient:
         """
         cached = self._cache.get(url)
         reply = self._get(url, cached.headers if cached else None)
-        if reply.status_code == 304 and cached is not None:
-            return cached.feed
         return _remember(url, self._cache, reply)
 
     def vehicles(self, url: str) -> tuple[VehiclePosition, ...]:
@@ -271,7 +280,7 @@ class AsyncGtfsRtClient:
                 async with self._http.stream("GET", url, headers=headers) as response:
                     if response.is_success:
                         _check_declared_length(url, response, self.max_bytes)
-                        content = await _aread_limited(url, response.aiter_bytes(), self.max_bytes)
+                        content = await _aread_limited(url, response, self.max_bytes)
                         return _Reply(response.status_code, response.headers, content)
                     if response.status_code == 304 and headers:
                         return _Reply(304, response.headers, b"")
@@ -297,8 +306,6 @@ class AsyncGtfsRtClient:
         """Asynchronous :meth:`GtfsRtClient.fetch_if_changed`."""
         cached = self._cache.get(url)
         reply = await self._get(url, cached.headers if cached else None)
-        if reply.status_code == 304 and cached is not None:
-            return cached.feed
         return _remember(url, self._cache, reply)
 
     async def vehicles(self, url: str) -> tuple[VehiclePosition, ...]:
