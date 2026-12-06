@@ -307,3 +307,19 @@ def test_too_large_error_keeps_the_real_status(vehicles_bytes: bytes) -> None:
     with pytest.raises(FeedFetchError) as info:
         client.fetch(URL)
     assert info.value.status_code == 203
+
+
+def test_304_after_a_concurrent_call_cleared_the_cache(vehicles_bytes: bytes) -> None:
+    # Another call for the same URL got a response without validators and dropped the
+    # cache entry while this request was waiting for its 304.
+    client: GtfsRtClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "If-None-Match" not in request.headers:
+            return httpx.Response(200, content=vehicles_bytes, headers={"ETag": '"v1"'})
+        client._cache.clear()
+        return httpx.Response(304)
+
+    client = GtfsRtClient(http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    first = client.fetch_if_changed(URL)
+    assert client.fetch_if_changed(URL) is first

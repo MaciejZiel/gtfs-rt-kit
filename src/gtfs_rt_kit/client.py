@@ -90,8 +90,12 @@ class _Cached:
         return headers
 
 
-def _remember(url: str, cache: dict[str, _Cached], reply: _Reply) -> Feed:
-    cached = cache.get(url)
+def _remember(url: str, cache: dict[str, _Cached], cached: _Cached | None, reply: _Reply) -> Feed:
+    """Feed for ``reply`` and the cache entry for the next conditional request.
+
+    ``cached`` is the entry the request was built from. It is passed in rather than
+    read again, because a concurrent call may have replaced or dropped it meanwhile.
+    """
     if reply.status_code == 304 and cached is not None:
         # A 304 may carry new validators (RFC 9111, section 4.3.4); keep the feed.
         cache[url] = _Cached(
@@ -214,7 +218,7 @@ class GtfsRtClient:
         """
         cached = self._cache.get(url)
         reply = self._get(url, cached.headers if cached else None)
-        return _remember(url, self._cache, reply)
+        return _remember(url, self._cache, cached, reply)
 
     def vehicles(self, url: str) -> tuple[VehiclePosition, ...]:
         """Vehicle positions from the feed at ``url``."""
@@ -306,7 +310,7 @@ class AsyncGtfsRtClient:
         """Asynchronous :meth:`GtfsRtClient.fetch_if_changed`."""
         cached = self._cache.get(url)
         reply = await self._get(url, cached.headers if cached else None)
-        return _remember(url, self._cache, reply)
+        return _remember(url, self._cache, cached, reply)
 
     async def vehicles(self, url: str) -> tuple[VehiclePosition, ...]:
         """Vehicle positions from the feed at ``url``."""
