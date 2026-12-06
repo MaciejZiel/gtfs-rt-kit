@@ -32,10 +32,12 @@ def main() -> None:
     gtfs = StaticGtfs(archive)
     first_trip = next(iter(gtfs.trips))
 
-    tracemalloc.start()
     started = time.perf_counter()
-    gtfs.stop_times(first_trip)
+    StaticGtfs(archive).stop_times(first_trip)
     elapsed = time.perf_counter() - started
+
+    tracemalloc.start()
+    gtfs.stop_times(first_trip)
     retained, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
 
@@ -43,7 +45,7 @@ def main() -> None:
     print(f"stop_times rows: {rows:,} ({len(archive) / mib:.1f} MiB zip)")
     print(f"retained: {retained / mib:6.1f} MiB  ({retained / rows:.0f} B/row)")
     print(f"peak:     {peak / mib:6.1f} MiB  ({peak / rows:.0f} B/row)")
-    print(f"parse time: {elapsed:.2f} s (under tracemalloc, so slower than usual)")
+    print(f"parse time: {elapsed:.2f} s")
 
 
 if __name__ == "__main__":

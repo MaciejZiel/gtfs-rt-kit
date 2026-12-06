@@ -10,11 +10,13 @@ from __future__ import annotations
 import csv
 import io
 import zipfile
+from array import array
 from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from functools import cached_property
+from itertools import pairwise
 from os import PathLike
 from pathlib import Path
 from typing import BinaryIO, TypeAlias
@@ -470,33 +472,105 @@ class StaticGtfs:
     # -- stop times -------------------------------------------------------------
 
     @cached_property
-    def _stop_times(self) -> Mapping[str, tuple[StopTime, ...]]:
-        index: dict[str, list[StopTime]] = defaultdict(list)
-        for row in self.rows("stop_times.txt"):
-            trip_id = _required(row, "trip_id", "stop_times.txt")
-            sequence = _int(row.get("stop_sequence"))
+    def _stop_times(self) -> Mapping[str, _TripStopTimes]:
+        # Stop times are by far the largest file (millions of rows for a big city), so
+        # they are not kept as StopTime objects: each trip stores its stop ids (one
+        # shared string per distinct id) and an int32 array of (sequence, arrival,
+        # departure) triples, with -1 for a missing time. StopTime objects are built
+        # on access by stop_times(). This keeps ~30 B per row instead of ~260 B.
+        trips: dict[str, tuple[list[str], array[int]]] = {}
+        shared_ids: dict[str, str] = {}
+        name = "stop_times.txt"
+        records = self._records(
+            name, ("trip_id", "stop_sequence", "stop_id", "arrival_time", "departure_time")
+        )
+        for trip_id, sequence_text, stop_id, arrival, departure in records:
+            if not trip_id:
+                raise StaticGtfsError(f"{name}: missing required column 'trip_id'")
+            sequence = _int(sequence_text)
             if sequence is None:
-                raise StaticGtfsError(f"stop_times.txt: trip {trip_id!r} row has no stop_sequence")
-            index[trip_id].append(
-                StopTime(
-                    trip_id=trip_id,
-                    stop_sequence=sequence,
-                    stop_id=_required(row, "stop_id", "stop_times.txt"),
-                    arrival=_time(row.get("arrival_time")),
-                    departure=_time(row.get("departure_time")),
+                raise StaticGtfsError(f"{name}: trip {trip_id!r} row has no stop_sequence")
+            if not stop_id:
+                raise StaticGtfsError(f"{name}: missing required column 'stop_id'")
+            entry = trips.get(trip_id)
+            if entry is None:
+                entry = trips[trip_id] = ([], array("i"))
+            entry[0].append(shared_ids.setdefault(stop_id, stop_id))
+            arrival_seconds = _time(arrival)
+            departure_seconds = _time(departure)
+            try:
+                entry[1].extend(
+                    (
+                        sequence,
+                        -1 if arrival_seconds is None else arrival_seconds,
+                        -1 if departure_seconds is None else departure_seconds,
+                    )
                 )
-            )
-        return {
-            trip_id: tuple(sorted(rows, key=lambda row: row.stop_sequence))
-            for trip_id, rows in index.items()
-        }
+            except OverflowError as error:
+                raise StaticGtfsError(
+                    f"{name}: trip {trip_id!r} has a value too large for stop_sequence or a time"
+                ) from error
+        return {trip_id: _TripStopTimes.build(*entry) for trip_id, entry in trips.items()}
 
     def stop_times(self, trip_id: str) -> tuple[StopTime, ...]:
         """Scheduled stop times of ``trip_id`` ordered by ``stop_sequence``.
 
         The first call parses ``stop_times.txt`` and indexes it by trip.
         """
-        return self._stop_times.get(trip_id, ())
+        entry = self._stop_times.get(trip_id)
+        return entry.unpack(trip_id) if entry is not None else ()
+
+    def _records(self, name: str, columns: tuple[str, ...]) -> Iterator[tuple[str, ...]]:
+        """Stream selected columns of a CSV file as stripped strings (``""`` if absent).
+
+        A leaner alternative to :meth:`rows` for large files: no dict per row.
+        """
+        if name not in self._names:
+            raise StaticGtfsError(f"GTFS archive has no {name}")
+        with (
+            self._open() as archive,
+            io.TextIOWrapper(archive.open(name), encoding="utf-8-sig", newline="") as text,
+        ):
+            reader = csv.reader(text)
+            header = [column.strip() for column in next(reader, [])]
+            indexes = [header.index(column) if column in header else -1 for column in columns]
+            for row in reader:
+                if not row:
+                    continue
+                size = len(row)
+                yield tuple(row[index].strip() if 0 <= index < size else "" for index in indexes)
+
+
+class _TripStopTimes:
+    """Compact stop times of one trip; see ``StaticGtfs._stop_times``."""
+
+    __slots__ = ("numbers", "stop_ids")
+
+    def __init__(self, stop_ids: tuple[str, ...], numbers: array[int]) -> None:
+        self.stop_ids = stop_ids
+        self.numbers = numbers
+
+    @classmethod
+    def build(cls, stop_ids: list[str], numbers: array[int]) -> _TripStopTimes:
+        sequences = numbers[0::3]
+        if any(a > b for a, b in pairwise(sequences)):
+            order = sorted(range(len(stop_ids)), key=sequences.__getitem__)
+            stop_ids = [stop_ids[i] for i in order]
+            numbers = array("i", (numbers[3 * i + k] for i in order for k in range(3)))
+        return cls(tuple(stop_ids), array("i", numbers))
+
+    def unpack(self, trip_id: str) -> tuple[StopTime, ...]:
+        numbers = self.numbers
+        return tuple(
+            StopTime(
+                trip_id=trip_id,
+                stop_sequence=numbers[3 * i],
+                stop_id=stop_id,
+                arrival=None if numbers[3 * i + 1] < 0 else numbers[3 * i + 1],
+                departure=None if numbers[3 * i + 2] < 0 else numbers[3 * i + 2],
+            )
+            for i, stop_id in enumerate(self.stop_ids)
+        )
 
 
 def _required(row: Mapping[str, str], column: str, filename: str) -> str:

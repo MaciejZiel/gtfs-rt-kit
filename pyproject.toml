@@ -87,7 +87,8 @@ python_version = "3.10"
 files = ["src", "tests", "examples", "scripts"]
 
 [tool.pytest.ini_options]
-addopts = "-ra --strict-markers"
+addopts = "-ra --strict-markers -m 'not slow'"
+markers = ["slow: memory benchmarks on a generated 200k-row feed (run with -m slow)"]
 testpaths = ["tests"]
 
 [tool.coverage.run]
