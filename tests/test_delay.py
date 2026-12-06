@@ -104,7 +104,7 @@ def test_match_by_stop_id_and_fallbacks(gtfs: StaticGtfs) -> None:
         ),
     )
     airport, untimed, empty, no_data = trip_delays(update, gtfs, service_date=DAY)
-    assert airport.stop_sequence is None
+    assert airport.stop_sequence == 3  # taken from the matched schedule row
     assert airport.scheduled == datetime(2026, 10, 12, 8, 30, tzinfo=WARSAW)
     assert airport.delay == -30
     assert airport.predicted == datetime(2026, 10, 12, 8, 29, 30, tzinfo=WARSAW)
@@ -331,7 +331,9 @@ def test_loop_trip_update_with_only_the_final_terminus(loop_gtfs: StaticGtfs) ->
     assert end.delay == 120
 
 
-def test_out_of_order_update_does_not_rewind_matching(loop_gtfs: StaticGtfs) -> None:
+def test_out_of_order_update_does_not_disturb_the_others(loop_gtfs: StaticGtfs) -> None:
+    # S2 comes after the second S1 visit, against the required order. The in-order
+    # updates keep their match and S2 is still matched on its own.
     update = TripUpdate(
         entity_id="x",
         trip=TripDescriptor(trip_id="LOOP", start_date="20261012"),
@@ -339,13 +341,44 @@ def test_out_of_order_update_does_not_rewind_matching(loop_gtfs: StaticGtfs) -> 
             StopTimeUpdate(stop_sequence=2, arrival=StopTimeEvent(delay=0)),
             StopTimeUpdate(stop_id="S1", arrival=StopTimeEvent(delay=0)),
             StopTimeUpdate(stop_id="S2", arrival=StopTimeEvent(delay=0)),
-            StopTimeUpdate(stop_id="S1", arrival=StopTimeEvent(delay=0)),
         ),
     )
-    _, first_s1, late_s2, second_s1 = trip_delays(update, loop_gtfs)
-    assert first_s1.scheduled == datetime(2026, 10, 12, 9, 20, tzinfo=WARSAW)
-    assert late_s2.scheduled == datetime(2026, 10, 12, 9, 10, tzinfo=WARSAW)
+    _, second_s1, late_s2 = trip_delays(update, loop_gtfs)
     assert second_s1.scheduled == datetime(2026, 10, 12, 9, 20, tzinfo=WARSAW)
+    assert late_s2.scheduled == datetime(2026, 10, 12, 9, 10, tzinfo=WARSAW)
+
+
+def test_late_loop_trip_keeps_both_terminus_visits(loop_gtfs: StaticGtfs) -> None:
+    # 15 minutes late: the first S1 at 09:15 is closer in time to the 09:20 visit, but
+    # the full update list only fits the schedule in order (S1, S2, S1).
+    def at(minute: int) -> StopTimeEvent:
+        return StopTimeEvent(time=datetime(2026, 10, 12, 9, minute, tzinfo=WARSAW))
+
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="LOOP", start_date="20261012"),
+        stop_time_updates=(
+            StopTimeUpdate(stop_id="S1", departure=at(15)),
+            StopTimeUpdate(stop_id="S2", arrival=at(25)),
+            StopTimeUpdate(stop_id="S1", arrival=at(35)),
+        ),
+    )
+    delays = trip_delays(update, loop_gtfs)
+    assert [d.stop_sequence for d in delays] == [1, 2, 3]
+    assert [d.delay for d in delays] == [900, 900, 900]
+
+
+def test_loop_trip_without_predicted_times_matches_in_order(loop_gtfs: StaticGtfs) -> None:
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="LOOP", start_date="20261012"),
+        stop_time_updates=(
+            StopTimeUpdate(stop_id="S1"),
+            StopTimeUpdate(stop_id="S2", arrival=StopTimeEvent(delay=60)),
+            StopTimeUpdate(stop_id="S1", arrival=StopTimeEvent(delay=30)),
+        ),
+    )
+    assert [d.stop_sequence for d in trip_delays(update, loop_gtfs)] == [1, 2, 3]
 
 
 def test_trip_after_midnight_reported_the_evening_before(gtfs: StaticGtfs) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Literal
@@ -153,57 +154,88 @@ def _match_schedule(
     day: date | None,
     tz: ZoneInfo,
 ) -> list[StopTime | None]:
-    """The scheduled stop of each update, walking the schedule in visit order.
+    """The scheduled stop of each update.
 
-    Updates are sorted by stop sequence (the specification requires it), so an update
-    that only names a stop is matched to a visit after the previous match. When a stop
-    is visited more than once (a loop) and the update has a predicted time, the visit
-    scheduled closest to that time wins; this also handles an update that only lists
-    the final terminus. Without a time, the first remaining visit wins. Matching never
-    moves backwards, so one out-of-order update does not shift the ones after it.
+    An update with a ``stop_sequence`` can only match that row; one with only a
+    ``stop_id`` can match any visit of the stop, which matters on loop lines. Updates
+    are sorted by stop sequence (the specification requires it), so the visits are
+    chosen together: as many updates as possible get rows in schedule order, and
+    among those assignments the one with the smallest total gap between predicted and
+    scheduled times wins (earlier visits win ties, e.g. without predicted times).
+    Updates that do not fit the order (a non-conforming feed) are matched on their own
+    to the visit closest in time.
     """
-    position = {row.stop_sequence: index for index, row in enumerate(schedule)}
-    matched: list[StopTime | None] = []
-    cursor = 0
-    for update in updates:
-        index: int | None = None
+    by_sequence = {row.stop_sequence: index for index, row in enumerate(schedule)}
+    visits: dict[str, list[int]] = defaultdict(list)
+    for index, row in enumerate(schedule):
+        visits[row.stop_id].append(index)
+
+    def candidates(update: StopTimeUpdate) -> list[int]:
         if update.stop_sequence is not None:
-            index = position.get(update.stop_sequence)
-        elif update.stop_id:
-            visits = [i for i, row in enumerate(schedule) if row.stop_id == update.stop_id]
-            # Out-of-order feeds: with no visit left ahead, prefer the one nearest behind.
-            candidates = [i for i in visits if i >= cursor] or visits[::-1]
-            index = _closest_visit(update, candidates, schedule, day, tz)
-        if index is None:
-            matched.append(None)
-            continue
-        matched.append(schedule[index])
-        cursor = max(cursor, index + 1)
+            index = by_sequence.get(update.stop_sequence)
+            return [] if index is None else [index]
+        return visits.get(update.stop_id, []) if update.stop_id else []
+
+    scheduled_at: dict[int, datetime | None] = {}
+
+    def gap(update: StopTimeUpdate, index: int) -> float:
+        event = update.arrival or update.departure
+        if event is None or event.time is None or day is None:
+            return 0.0
+        if index not in scheduled_at:
+            row = schedule[index]
+            seconds = row.arrival if row.arrival is not None else row.departure
+            scheduled_at[index] = None if seconds is None else scheduled_datetime(day, seconds, tz)
+        scheduled = scheduled_at[index]
+        return 0.0 if scheduled is None else abs((event.time - scheduled).total_seconds())
+
+    options = [candidates(update) for update in updates]
+    if all(len(found) <= 1 for found in options):
+        # No stop is ambiguous (the usual case): nothing to choose.
+        return [schedule[found[0]] if found else None for found in options]
+
+    # Dynamic programming over the updates. A state is keyed by the last schedule
+    # index used (-1: none yet) and holds (penalty for updates left out of the order,
+    # total gap). Leaving out an update with an explicit stop_sequence costs more,
+    # because its position is certain. Each step records, per state, the previous
+    # state and the index chosen, so the best assignment can be walked back.
+    states: dict[int, tuple[int, float]] = {-1: (0, 0.0)}
+    steps: list[dict[int, tuple[int, int | None]]] = []
+    for update, found in zip(updates, options, strict=True):
+        penalty = (2 if update.stop_sequence is not None else 1) if found else 0
+        following: dict[int, tuple[int, float]] = {}
+        back: dict[int, tuple[int, int | None]] = {}
+        for last in sorted(states):
+            skipped, total = states[last]
+            moves: list[tuple[int, tuple[int, float], int | None]] = [
+                (last, (skipped + penalty, total), None)
+            ]
+            moves += [
+                (index, (skipped, total + gap(update, index)), index)
+                for index in found
+                if index > last
+            ]
+            for key, score, chosen in moves:
+                if key not in following or score < following[key]:
+                    following[key] = score
+                    back[key] = (last, chosen)
+        states = following
+        steps.append(back)
+
+    key = min(sorted(states), key=states.__getitem__)
+    chosen_indexes: list[int | None] = []
+    for back in reversed(steps):
+        key, chosen = back[key]
+        chosen_indexes.append(chosen)
+    chosen_indexes.reverse()
+
+    matched: list[StopTime | None] = []
+    for update, found, position in zip(updates, options, chosen_indexes, strict=True):
+        if position is None and found:
+            # Out of order: match on its own, to the visit closest in time.
+            position = min(found, key=lambda i: gap(update, i))
+        matched.append(schedule[position] if position is not None else None)
     return matched
-
-
-def _closest_visit(
-    update: StopTimeUpdate,
-    candidates: list[int],
-    schedule: tuple[StopTime, ...],
-    day: date | None,
-    tz: ZoneInfo,
-) -> int | None:
-    if not candidates:
-        return None
-    event = update.arrival or update.departure
-    if len(candidates) == 1 or day is None or event is None or event.time is None:
-        return candidates[0]
-    predicted = event.time
-
-    def gap(index: int) -> float:
-        row = schedule[index]
-        seconds = row.arrival if row.arrival is not None else row.departure
-        if seconds is None:
-            return float("inf")
-        return abs((predicted - scheduled_datetime(day, seconds, tz)).total_seconds())
-
-    return min(candidates, key=gap)
 
 
 def _stop_delay(
@@ -213,9 +245,12 @@ def _stop_delay(
     tz: ZoneInfo,
 ) -> StopDelay:
     stop_id = update.stop_id or (scheduled_stop.stop_id if scheduled_stop else None)
+    stop_sequence = update.stop_sequence
+    if stop_sequence is None and scheduled_stop is not None:
+        stop_sequence = scheduled_stop.stop_sequence
     if update.schedule_relationship in {"SKIPPED", "NO_DATA"}:
         return StopDelay(
-            stop_sequence=update.stop_sequence,
+            stop_sequence=stop_sequence,
             stop_id=stop_id,
             event=None,
             scheduled=None,
@@ -256,7 +291,7 @@ def _stop_delay(
             predicted = scheduled + timedelta(seconds=delay)
 
     return StopDelay(
-        stop_sequence=update.stop_sequence,
+        stop_sequence=stop_sequence,
         stop_id=stop_id,
         event=kind,
         scheduled=scheduled,
