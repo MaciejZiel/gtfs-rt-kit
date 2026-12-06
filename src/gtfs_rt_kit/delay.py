@@ -122,25 +122,49 @@ def trip_delays(
     tz = static.timezone
     day = service_date or resolve_service_date(update, static)
     schedule = static.stop_times(update.trip_id) if update.trip_id else ()
-    by_sequence = {stop_time.stop_sequence: stop_time for stop_time in schedule}
-    by_stop = {stop_time.stop_id: stop_time for stop_time in schedule}
     return tuple(
-        _stop_delay(stop_update, by_sequence, by_stop, day, tz)
-        for stop_update in update.stop_time_updates
+        _stop_delay(stop_update, scheduled_stop, day, tz)
+        for stop_update, scheduled_stop in zip(
+            update.stop_time_updates,
+            _match_schedule(update.stop_time_updates, schedule),
+            strict=True,
+        )
     )
+
+
+def _match_schedule(
+    updates: tuple[StopTimeUpdate, ...], schedule: tuple[StopTime, ...]
+) -> list[StopTime | None]:
+    """The scheduled stop of each update, walking the schedule in visit order.
+
+    Updates are sorted by stop sequence (the specification requires it), so an update
+    that only names a stop is matched to that stop's first visit after the previous
+    match. A trip that passes the same stop twice (a loop) gets both visits right.
+    """
+    position = {row.stop_sequence: index for index, row in enumerate(schedule)}
+    matched: list[StopTime | None] = []
+    cursor = 0
+    for update in updates:
+        index: int | None = None
+        if update.stop_sequence is not None:
+            index = position.get(update.stop_sequence)
+        elif update.stop_id:
+            visits = [i for i, row in enumerate(schedule) if row.stop_id == update.stop_id]
+            index = next((i for i in visits if i >= cursor), visits[0] if visits else None)
+        if index is None:
+            matched.append(None)
+            continue
+        matched.append(schedule[index])
+        cursor = index + 1
+    return matched
 
 
 def _stop_delay(
     update: StopTimeUpdate,
-    by_sequence: dict[int, StopTime],
-    by_stop: dict[str, StopTime],
+    scheduled_stop: StopTime | None,
     day: date | None,
     tz: ZoneInfo,
 ) -> StopDelay:
-    if update.stop_sequence is not None:
-        scheduled_stop = by_sequence.get(update.stop_sequence)
-    else:
-        scheduled_stop = by_stop.get(update.stop_id or "")
     stop_id = update.stop_id or (scheduled_stop.stop_id if scheduled_stop else None)
     if update.schedule_relationship in {"SKIPPED", "NO_DATA"}:
         return StopDelay(
@@ -206,24 +230,22 @@ def estimate_vehicle_delay(
         return None
     if vehicle.current_status not in {None, "STOPPED_AT"}:
         return None
-    schedule = static.stop_times(vehicle.trip_id)
-    stop_time = next(
-        (
-            row
-            for row in schedule
-            if (
-                row.stop_sequence == vehicle.current_stop_sequence
-                if vehicle.current_stop_sequence is not None
-                else row.stop_id == vehicle.stop_id
-            )
-        ),
-        None,
-    )
-    if stop_time is None:
+    times: list[int] = []
+    for row in static.stop_times(vehicle.trip_id):
+        if vehicle.current_stop_sequence is not None:
+            at_stop = row.stop_sequence == vehicle.current_stop_sequence
+        else:
+            at_stop = row.stop_id == vehicle.stop_id
+        seconds = row.arrival if row.arrival is not None else row.departure
+        if at_stop and seconds is not None:
+            times.append(seconds)
+    if not times:
         return None
-    seconds = stop_time.arrival if stop_time.arrival is not None else stop_time.departure
     tz = static.timezone
     day = service_date or resolve_service_date(vehicle, static)
-    if seconds is None or day is None:
+    if day is None:
         return None
-    return round((vehicle.timestamp - scheduled_datetime(day, seconds, tz)).total_seconds())
+    timestamp = vehicle.timestamp
+    # A loop trip visits its terminus twice: take the visit closest to the report.
+    delays = (round((timestamp - scheduled_datetime(day, t, tz)).total_seconds()) for t in times)
+    return min(delays, key=abs)

@@ -239,3 +239,66 @@ def test_resolve_service_date_falls_back_to_predicted_times(gtfs: StaticGtfs) ->
     )
     assert resolve_service_date(unknown, gtfs) == date(2026, 10, 13)
     assert resolve_service_date(TripUpdate("x", TripDescriptor(trip_id="T15-1")), gtfs) is None
+
+
+@pytest.fixture
+def loop_gtfs() -> StaticGtfs:
+    """A circular trip that starts and ends at the same stop (S1 -> S2 -> S1)."""
+    import io
+    import zipfile
+
+    files = {
+        "agency.txt": "agency_name,agency_timezone\nZTM,Europe/Warsaw\n",
+        "trips.txt": "route_id,service_id,trip_id\nL,WD,LOOP\n",
+        "stop_times.txt": (
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+            "LOOP,09:00:00,09:00:00,S1,1\n"
+            "LOOP,09:10:00,09:10:00,S2,2\n"
+            "LOOP,09:20:00,09:20:00,S1,3\n"
+        ),
+    }
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+    return StaticGtfs(buffer.getvalue())
+
+
+def test_loop_trip_matched_by_stop_id_keeps_visit_order(loop_gtfs: StaticGtfs) -> None:
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="LOOP", start_date="20261012"),
+        stop_time_updates=(
+            StopTimeUpdate(stop_id="S1", departure=StopTimeEvent(delay=30)),
+            StopTimeUpdate(stop_id="S2", arrival=StopTimeEvent(delay=60)),
+            StopTimeUpdate(stop_id="S1", arrival=StopTimeEvent(delay=90)),
+        ),
+    )
+    start, middle, end = trip_delays(update, loop_gtfs)
+    assert start.scheduled == datetime(2026, 10, 12, 9, 0, tzinfo=WARSAW)
+    assert middle.scheduled == datetime(2026, 10, 12, 9, 10, tzinfo=WARSAW)
+    assert end.scheduled == datetime(2026, 10, 12, 9, 20, tzinfo=WARSAW)
+
+
+def test_loop_trip_partial_update_starts_after_first_visit(loop_gtfs: StaticGtfs) -> None:
+    # Updates for stops already passed are often dropped; the remaining S1 is the end.
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="LOOP", start_date="20261012"),
+        stop_time_updates=(
+            StopTimeUpdate(stop_sequence=2, arrival=StopTimeEvent(delay=60)),
+            StopTimeUpdate(stop_id="S1", arrival=StopTimeEvent(delay=90)),
+        ),
+    )
+    _, end = trip_delays(update, loop_gtfs)
+    assert end.scheduled == datetime(2026, 10, 12, 9, 20, tzinfo=WARSAW)
+
+
+def test_vehicle_on_loop_trip_uses_visit_closest_in_time(loop_gtfs: StaticGtfs) -> None:
+    vehicle = VehiclePosition(
+        entity_id="v",
+        trip=TripDescriptor(trip_id="LOOP", start_date="20261012"),
+        stop_id="S1",
+        timestamp=datetime(2026, 10, 12, 9, 21, tzinfo=WARSAW),
+    )
+    assert estimate_vehicle_delay(vehicle, loop_gtfs) == 60
