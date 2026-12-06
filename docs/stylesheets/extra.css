@@ -1,0 +1,23 @@
+/* Colours come from docs/logo.svg: a navy header and the orange of the signal arcs.
+   The logo orange (#f97316) is too light for text on white, so light-mode links use
+   a darker shade (5.4:1 on white); dark mode uses a lighter one (7.1:1 on slate). */
+
+[data-md-color-scheme="default"] {
+  --md-primary-fg-color: #0b1020;
+  --md-primary-fg-color--light: #1b2238;
+  --md-primary-fg-color--dark: #05080f;
+  --md-primary-bg-color: #f4efe6;
+  --md-primary-bg-color--light: #f4efe6b3;
+  --md-accent-fg-color: #a3420c;
+  --md-typeset-a-color: #b4480a;
+}
+
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #0b1020;
+  --md-primary-fg-color--light: #1b2238;
+  --md-primary-fg-color--dark: #05080f;
+  --md-primary-bg-color: #f4efe6;
+  --md-primary-bg-color--light: #f4efe6b3;
+  --md-accent-fg-color: #f97316;
+  --md-typeset-a-color: #fb923c;
+}

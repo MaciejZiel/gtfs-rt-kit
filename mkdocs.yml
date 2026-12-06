@@ -8,6 +8,8 @@ copyright: Copyright &copy; 2026 Maciej Zieliński
 
 theme:
   name: material
+  logo: logo.svg
+  favicon: logo.svg
   features:
     - content.code.copy
     - navigation.sections
@@ -16,13 +18,15 @@ theme:
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
-      primary: red
+      primary: custom
+      accent: custom
       toggle:
         icon: material/weather-night
         name: Switch to dark mode
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
-      primary: red
+      primary: custom
+      accent: custom
       toggle:
         icon: material/weather-sunny
         name: Switch to light mode
@@ -39,6 +43,9 @@ nav:
       - Any GTFS-Realtime feed: examples/generic.md
   - API reference: api.md
   - Changelog: changelog.md
+
+extra_css:
+  - stylesheets/extra.css
 
 plugins:
   - search
