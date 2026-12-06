@@ -9,6 +9,7 @@ from gtfs_rt_kit import (
     Alert,
     EntitySelector,
     Feed,
+    FeedHeader,
     TimeRange,
     TranslatedString,
     Translation,
@@ -93,3 +94,51 @@ def test_feed_helpers(
         alerts=alerts.alerts,
     )
     assert len(list(combined)) == len(combined) == 10
+
+
+def test_feed_age_and_staleness() -> None:
+    feed = Feed(header=FeedHeader("2.0", timestamp=NOON))
+    later = NOON + timedelta(seconds=90)
+    assert feed.age(now=later) == timedelta(seconds=90)
+    assert feed.is_stale(60, now=later)
+    assert not feed.is_stale(timedelta(minutes=2), now=later)
+    current = feed.age()  # defaults to the current time
+    assert current is not None
+    assert current > timedelta(0)
+
+
+def test_feed_without_timestamp_is_always_stale() -> None:
+    feed = Feed(header=FeedHeader("2.0"))
+    assert feed.age(now=NOON) is None
+    assert feed.is_stale(3600, now=NOON)
+
+
+def test_apply_differential_feed() -> None:
+    full = Feed(
+        header=FeedHeader("2.0", timestamp=NOON),
+        vehicles=(VehiclePosition("a"), VehiclePosition("b"), VehiclePosition("c")),
+        alerts=(Alert("x"),),
+    )
+    later = NOON + timedelta(seconds=30)
+    moved_b = VehiclePosition("b", stop_id="S2")
+    diff = Feed(
+        header=FeedHeader("2.0", incrementality="DIFFERENTIAL", timestamp=later),
+        vehicles=(moved_b, VehiclePosition("d")),
+        deleted_entity_ids=("c", "x"),
+    )
+    assert diff.is_differential
+    assert not full.is_differential
+
+    merged = full.apply(diff)
+    assert [v.entity_id for v in merged.vehicles] == ["a", "b", "d"]
+    assert merged.vehicles[1] is moved_b
+    assert merged.alerts == ()
+    assert merged.header.incrementality == "FULL_DATASET"
+    assert merged.timestamp == later
+    assert merged.deleted_entity_ids == ()
+
+
+def test_apply_full_dataset_replaces_everything() -> None:
+    old = Feed(header=FeedHeader("2.0"), vehicles=(VehiclePosition("a"),))
+    new = Feed(header=FeedHeader("2.0", timestamp=NOON))
+    assert old.apply(new) is new
