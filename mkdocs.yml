@@ -38,6 +38,7 @@ nav:
       - Static GTFS: static.md
       - Matching and delays: matching.md
       - Command line: cli.md
+      - Limitations: limitations.md
   - Examples:
       - Warsaw (ZTM): examples/warsaw.md
       - Any GTFS-Realtime feed: examples/generic.md
