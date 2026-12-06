@@ -23,5 +23,5 @@ gtfs-rt-kit alerts https://mkuran.pl/gtfs/warsaw/alerts.pb --lang pl --active
 ## Script
 
 ```python
---8 < --"examples/warsaw_live.py"
+--8<-- "examples/warsaw_live.py"
 ```
