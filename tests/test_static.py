@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import zipfile
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -191,3 +192,63 @@ def test_lenient_numbers() -> None:
     assert stop.latitude is None
     assert stop.longitude is None
     assert stop.location_type == 0
+
+
+def test_services_on(static_zip_bytes: bytes) -> None:
+    gtfs = StaticGtfs(static_zip_bytes)
+    assert gtfs.services_on(date(2026, 10, 12)) == {"WD"}  # Monday
+    assert gtfs.services_on(date(2026, 10, 17)) == frozenset()  # Saturday
+    # Independence Day: weekday service removed, holiday service added.
+    assert gtfs.services_on(date(2026, 11, 11)) == {"HOL"}
+    assert gtfs.services_on(date(2027, 1, 4)) == frozenset()  # after end_date
+
+
+def test_calendar_rows(static_zip_bytes: bytes) -> None:
+    gtfs = StaticGtfs(static_zip_bytes)
+    weekdays = gtfs.calendar["WD"]
+    assert weekdays.start_date == date(2026, 1, 1)
+    assert weekdays.end_date == date(2026, 12, 31)
+    assert weekdays.runs_on(date(2026, 10, 16))  # Friday
+    assert not weekdays.runs_on(date(2026, 10, 18))  # Sunday
+    removed, added = gtfs.calendar_dates
+    assert (removed.service_id, removed.date, removed.added) == ("WD", date(2026, 11, 11), False)
+    assert added.added
+
+
+def test_services_on_with_calendar_dates_only() -> None:
+    gtfs = StaticGtfs(
+        make_zip({"calendar_dates.txt": "service_id,date,exception_type\nX,20261012,1\n"})
+    )
+    assert gtfs.calendar == {}
+    assert gtfs.services_on(date(2026, 10, 12)) == {"X"}
+    assert gtfs.services_on(date(2026, 10, 13)) == frozenset()
+
+
+def test_services_on_without_calendar_files() -> None:
+    gtfs = StaticGtfs(make_zip({"agency.txt": "agency_name,agency_timezone\nA,UTC\n"}))
+    assert not gtfs.has_calendar
+    with pytest.raises(StaticGtfsError, match=r"calendar\.txt"):
+        gtfs.services_on(date(2026, 10, 12))
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"calendar.txt": "service_id,monday,start_date,end_date\nX,1,2026-01-01,20261231\n"},
+        {"calendar_dates.txt": "service_id,date,exception_type\nX,20261012,3\n"},
+    ],
+)
+def test_malformed_calendar(files: dict[str, str]) -> None:
+    gtfs = StaticGtfs(make_zip(files))
+    with pytest.raises(StaticGtfsError):
+        gtfs.services_on(date(2026, 10, 12))
+
+
+def test_trips_for_route_on_a_service_date(static_zip_bytes: bytes) -> None:
+    gtfs = StaticGtfs(static_zip_bytes)
+    assert [t.trip_id for t in gtfs.trips_for_route("175")] == ["T175-1", "T175-HOL"]
+    holiday = gtfs.trips_for_route("175", service_date=date(2026, 11, 11))
+    assert [t.trip_id for t in holiday] == ["T175-HOL"]
+    monday = gtfs.trips_for_route("175", service_date=date(2026, 10, 12))
+    assert [t.trip_id for t in monday] == ["T175-1"]
+    assert gtfs.trips_for_route("nope") == ()

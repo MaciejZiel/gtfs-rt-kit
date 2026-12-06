@@ -31,7 +31,7 @@ from .models import (
     VehiclePosition,
 )
 from .retry import RetryPolicy
-from .static import Agency, Route, StaticGtfs, Stop, StopTime, Trip
+from .static import Agency, Calendar, CalendarDate, Route, StaticGtfs, Stop, StopTime, Trip
 
 if TYPE_CHECKING:
     from .client import AsyncGtfsRtClient, GtfsRtClient
@@ -42,6 +42,8 @@ __all__ = [
     "Agency",
     "Alert",
     "AsyncGtfsRtClient",
+    "Calendar",
+    "CalendarDate",
     "EntitySelector",
     "Feed",
     "FeedDecodeError",

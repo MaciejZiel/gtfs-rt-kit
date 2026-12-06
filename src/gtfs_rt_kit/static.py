@@ -13,6 +13,7 @@ import zipfile
 from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from datetime import date, datetime
 from functools import cached_property
 from os import PathLike
 from pathlib import Path
@@ -23,6 +24,8 @@ from .errors import StaticGtfsError
 
 __all__ = [
     "Agency",
+    "Calendar",
+    "CalendarDate",
     "Route",
     "StaticGtfs",
     "Stop",
@@ -154,6 +157,39 @@ class StopTime:
     stop_id: str
     arrival: int | None = None
     departure: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Calendar:
+    """A row of ``calendar.txt``: the weekly pattern of a service within a date range."""
+
+    service_id: str
+    weekdays: tuple[bool, bool, bool, bool, bool, bool, bool]
+    """Whether the service runs on each day of the week, Monday first."""
+    start_date: date
+    end_date: date
+
+    def runs_on(self, day: date) -> bool:
+        """Whether the weekly pattern covers ``day`` (``calendar_dates.txt`` not applied)."""
+        return self.start_date <= day <= self.end_date and self.weekdays[day.weekday()]
+
+
+@dataclass(frozen=True, slots=True)
+class CalendarDate:
+    """A row of ``calendar_dates.txt``: a service added or removed on one date."""
+
+    service_id: str
+    date: date
+    exception_type: int
+    """``1`` when the service is added on ``date``, ``2`` when it is removed."""
+
+    @property
+    def added(self) -> bool:
+        """Whether the service runs on ``date`` (exception type 1)."""
+        return self.exception_type == 1
+
+
+_WEEKDAY_COLUMNS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
 Source: TypeAlias = "str | PathLike[str] | bytes | BinaryIO"
@@ -339,9 +375,97 @@ class StaticGtfs:
         """The trip with ``trip_id``, if any."""
         return self.trips.get(trip_id)
 
-    def trips_for_route(self, route_id: str) -> tuple[Trip, ...]:
-        """All trips of ``route_id``."""
-        return tuple(trip for trip in self.trips.values() if trip.route_id == route_id)
+    @cached_property
+    def _trips_by_route(self) -> Mapping[str, tuple[Trip, ...]]:
+        index: dict[str, list[Trip]] = defaultdict(list)
+        for trip in self.trips.values():
+            index[trip.route_id].append(trip)
+        return {route_id: tuple(trips) for route_id, trips in index.items()}
+
+    def trips_for_route(
+        self, route_id: str, *, service_date: date | None = None
+    ) -> tuple[Trip, ...]:
+        """Trips of ``route_id`` in file order.
+
+        With ``service_date``, only trips whose service runs on that date
+        (see :meth:`services_on`).
+        """
+        trips = self._trips_by_route.get(route_id, ())
+        if service_date is None:
+            return trips
+        services = self.services_on(service_date)
+        return tuple(trip for trip in trips if trip.service_id in services)
+
+    # -- calendar ---------------------------------------------------------------
+
+    @property
+    def has_calendar(self) -> bool:
+        """Whether the archive has ``calendar.txt`` or ``calendar_dates.txt``."""
+        return self.has_file("calendar.txt") or self.has_file("calendar_dates.txt")
+
+    @cached_property
+    def calendar(self) -> Mapping[str, Calendar]:
+        """Rows of ``calendar.txt`` keyed by ``service_id`` (empty if the file is absent)."""
+        if not self.has_file("calendar.txt"):
+            return {}
+        result: dict[str, Calendar] = {}
+        for row in self.rows("calendar.txt"):
+            service_id = _required(row, "service_id", "calendar.txt")
+            mon, tue, wed, thu, fri, sat, sun = (row.get(day) == "1" for day in _WEEKDAY_COLUMNS)
+            result[service_id] = Calendar(
+                service_id=service_id,
+                weekdays=(mon, tue, wed, thu, fri, sat, sun),
+                start_date=_date(row, "start_date", "calendar.txt"),
+                end_date=_date(row, "end_date", "calendar.txt"),
+            )
+        return result
+
+    @cached_property
+    def calendar_dates(self) -> tuple[CalendarDate, ...]:
+        """Rows of ``calendar_dates.txt`` in file order (empty if the file is absent)."""
+        if not self.has_file("calendar_dates.txt"):
+            return ()
+        result: list[CalendarDate] = []
+        for row in self.rows("calendar_dates.txt"):
+            exception_type = _int(row.get("exception_type"))
+            if exception_type not in {1, 2}:
+                raise StaticGtfsError(
+                    f"calendar_dates.txt: invalid exception_type {row.get('exception_type')!r}"
+                )
+            result.append(
+                CalendarDate(
+                    service_id=_required(row, "service_id", "calendar_dates.txt"),
+                    date=_date(row, "date", "calendar_dates.txt"),
+                    exception_type=exception_type,
+                )
+            )
+        return tuple(result)
+
+    @cached_property
+    def _exceptions_by_date(self) -> Mapping[date, tuple[CalendarDate, ...]]:
+        index: dict[date, list[CalendarDate]] = defaultdict(list)
+        for exception in self.calendar_dates:
+            index[exception.date].append(exception)
+        return {day: tuple(rows) for day, rows in index.items()}
+
+    def services_on(self, day: date) -> frozenset[str]:
+        """Ids of the services that run on ``day``.
+
+        The weekly patterns of ``calendar.txt`` apply first, then the additions and
+        removals of ``calendar_dates.txt``.
+
+        Raises:
+            StaticGtfsError: if the archive has neither calendar file.
+        """
+        if not self.has_calendar:
+            raise StaticGtfsError("GTFS archive has neither calendar.txt nor calendar_dates.txt")
+        services = {entry.service_id for entry in self.calendar.values() if entry.runs_on(day)}
+        for exception in self._exceptions_by_date.get(day, ()):
+            if exception.added:
+                services.add(exception.service_id)
+            else:
+                services.discard(exception.service_id)
+        return frozenset(services)
 
     # -- stop times -------------------------------------------------------------
 
@@ -380,6 +504,14 @@ def _required(row: Mapping[str, str], column: str, filename: str) -> str:
     if not value:
         raise StaticGtfsError(f"{filename}: missing required column {column!r}")
     return value
+
+
+def _date(row: Mapping[str, str], column: str, filename: str) -> date:
+    value = _required(row, column, filename)
+    try:
+        return datetime.strptime(value, "%Y%m%d").date()
+    except ValueError as error:
+        raise StaticGtfsError(f"{filename}: invalid {column} {value!r}") from error
 
 
 def _float(value: str | None) -> float | None:
