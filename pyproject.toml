@@ -29,7 +29,9 @@ classifiers = [
 ]
 dependencies = [
     "gtfs-realtime-bindings>=2.1",
-    "protobuf>=4.21",
+    # protobuf before 5.27 cannot be imported on Python 3.14 (custom tp_new metaclasses).
+    "protobuf>=4.21 ; python_version < '3.14'",
+    "protobuf>=5.27 ; python_version >= '3.14'",
     "tzdata>=2025.2 ; sys_platform == 'win32'",
 ]
 
