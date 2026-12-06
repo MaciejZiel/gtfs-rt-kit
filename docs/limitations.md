@@ -7,14 +7,15 @@ before relying on it than find out from a wrong delay at 1 a.m.
 
 When a feed leaves `start_date` empty, I have to guess which service day a trip
 belongs to. [`resolve_service_date`][gtfs_rt_kit.delay.resolve_service_date]
-tries the local date of the update and the day before, drops days on which the
-calendar says the trip does not run, and picks the day whose scheduled span is closest
-to the update's timestamp. That covers trips past midnight (`25:10:00`), which 0.1.0
-placed on the wrong day, so their delays came out close to minus 24 hours.
+tries the local date of the update, the day before and the day after, drops days on
+which the calendar says the trip does not run, and picks the day whose scheduled span
+is closest to the update's timestamp. That covers trips past midnight (`25:10:00`),
+which 0.1.0 placed on the wrong day, so their delays came out close to minus 24 hours.
 
-It does not consider the following day. A producer that publishes predictions for
-tomorrow's 05:00 trip at 17:00 today will get matched to today's run. If your feed
-does that, pass `service_date=` yourself.
+It is still a guess based on "closest in time". A producer that publishes predictions
+for tomorrow's 05:00 trip at 15:00 today, when the same trip also ran at 05:00 this
+morning, gets matched to this morning's run. If your feed does that, pass
+`service_date=` yourself.
 
 ## Static GTFS lives in memory
 
@@ -38,7 +39,8 @@ The timezone comes from the first agency. `stop_timezone` is ignored, and so is
 - [`estimate_vehicle_delay`][gtfs_rt_kit.delay.estimate_vehicle_delay] only answers for
   a vehicle reported at a stop. It does not interpolate between stops.
 - Stop time updates without a `stop_sequence` are matched by `stop_id` in visit order,
-  which relies on the feed sorting them as the specification requires.
+  which relies on the feed sorting them as the specification requires. On a loop
+  line, an update without a predicted time goes to the next remaining visit.
 
 ## Realtime feeds
 
@@ -47,7 +49,8 @@ The timezone comes from the first agency. `stop_timezone` is ignored, and so is
   `Shape`, `Stop` and `TripModifications` entities, and agency extensions such as
   NYCT's.
 - `DIFFERENTIAL` feeds are decoded as they are. [`Feed.apply`][gtfs_rt_kit.models.Feed.apply]
-  merges one into a full feed by replacing whole entities. The specification leaves
+  merges one into a full feed by replacing whole entities, and ignores updates older
+  than the feed it is applied to. The specification leaves
   differential feeds loosely defined and I have not tested this against a real
   differential producer.
 - `fetch_if_changed` keeps the last feed per URL in the client object, in memory. It

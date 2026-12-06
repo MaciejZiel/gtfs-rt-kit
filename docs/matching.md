@@ -35,7 +35,9 @@ stops are flagged with `skipped=True`.
 
 Updates that carry a `stop_sequence` are matched by it. Updates with only a `stop_id`
 are matched in visit order, so a loop line that starts and ends at the same stop gets
-its first and last stop right.
+its first and last stop right. When the stop is visited twice and the update has a
+predicted time, the visit scheduled closest to it wins, so an update that only lists
+the final terminus is not mistaken for the first stop.
 
 ### Service date
 
@@ -45,9 +47,9 @@ the calendar day after it. The service date is, in order:
 1. `service_date=` if you pass it;
 2. the trip's `start_date` from the feed;
 3. otherwise [`resolve_service_date`][gtfs_rt_kit.delay.resolve_service_date] picks
-   between the local date of the update and the day before: days on which the calendar
-   says the trip does not run are dropped, then the day whose scheduled span is closest
-   to the update's time wins.
+   between the local date of the update, the day before and the day after: days on
+   which the calendar says the trip does not run are dropped, then the day whose
+   scheduled span is closest to the update's time wins.
 
 Scheduled times follow the GTFS definition ("noon minus 12 hours"), so days with a
 daylight-saving change come out right as well.

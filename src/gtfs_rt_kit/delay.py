@@ -61,15 +61,26 @@ def service_date_of(update: TripUpdate | VehiclePosition, tz: ZoneInfo) -> date 
 def resolve_service_date(update: TripUpdate | VehiclePosition, static: StaticGtfs) -> date | None:
     """Service date of the trip instance that ``update`` describes.
 
-    The trip's ``start_date`` wins when the feed sets it. Otherwise both the local date
-    of the update (``d``) and the day before (``d - 1``) are candidates, because a trip
-    scheduled at ``25:10:00`` runs on the calendar day after its service day. The
+    The trip's ``start_date`` wins when the feed sets it. Otherwise the local date of
+    the update (``d``), the day before and the day after are candidates: a trip
+    scheduled at ``25:10:00`` runs on the calendar day after its service day, and
+    producers publish predictions for tomorrow's first trips before midnight.
+
+    When the archive has calendar files, candidates on which the trip's service does
+    not run are dropped (unless that would drop all of them). Of the rest, the
     candidate whose scheduled span (first to last stop) lies closest to the update's
-    time is chosen; on a tie, ``d`` wins.
+    time is chosen; on a tie, ``d`` wins, then ``d - 1``.
 
     The update's time is its ``timestamp`` or, for a trip update without one, the first
     predicted time among its stop time updates. Returns ``None`` when neither is known.
     """
+    schedule = static.stop_times(update.trip_id) if update.trip_id else ()
+    return _resolve_service_date(update, static, schedule)
+
+
+def _resolve_service_date(
+    update: TripUpdate | VehiclePosition, static: StaticGtfs, schedule: tuple[StopTime, ...]
+) -> date | None:
     trip = update.trip
     if trip is not None and trip.start_date:
         return datetime.strptime(trip.start_date, "%Y%m%d").date()
@@ -79,10 +90,7 @@ def resolve_service_date(update: TripUpdate | VehiclePosition, static: StaticGtf
     tz = static.timezone
     today = moment.astimezone(tz).date()
     seconds = [
-        value
-        for row in (static.stop_times(update.trip_id) if update.trip_id else ())
-        for value in (row.arrival, row.departure)
-        if value is not None
+        value for row in schedule for value in (row.arrival, row.departure) if value is not None
     ]
     if not seconds:
         return today
@@ -95,11 +103,16 @@ def resolve_service_date(update: TripUpdate | VehiclePosition, static: StaticGtf
             return (start - moment).total_seconds()
         return max((moment - end).total_seconds(), 0.0)
 
-    candidates = [today, today - timedelta(days=1)]
-    static_trip = static.trip(update.trip_id) if update.trip_id else None
-    if static_trip is not None and static.has_calendar:
-        running = [day for day in candidates if static_trip.service_id in static.services_on(day)]
-        candidates = running or candidates
+    one_day = timedelta(days=1)
+    candidates = [today, today - one_day, today + one_day]
+    # trips.txt is only needed for the calendar check; archives without it still work.
+    if update.trip_id and static.has_calendar and static.has_file("trips.txt"):
+        static_trip = static.trip(update.trip_id)
+        if static_trip is not None:
+            running = [
+                day for day in candidates if static_trip.service_id in static.services_on(day)
+            ]
+            candidates = running or candidates
     return min(candidates, key=distance)
 
 
@@ -125,26 +138,29 @@ def trip_delays(
     Without ``service_date``, the date comes from :func:`resolve_service_date`.
     """
     tz = static.timezone
-    day = service_date or resolve_service_date(update, static)
     schedule = static.stop_times(update.trip_id) if update.trip_id else ()
+    day = service_date or _resolve_service_date(update, static, schedule)
+    matched = _match_schedule(update.stop_time_updates, schedule, day, tz)
     return tuple(
         _stop_delay(stop_update, scheduled_stop, day, tz)
-        for stop_update, scheduled_stop in zip(
-            update.stop_time_updates,
-            _match_schedule(update.stop_time_updates, schedule),
-            strict=True,
-        )
+        for stop_update, scheduled_stop in zip(update.stop_time_updates, matched, strict=True)
     )
 
 
 def _match_schedule(
-    updates: tuple[StopTimeUpdate, ...], schedule: tuple[StopTime, ...]
+    updates: tuple[StopTimeUpdate, ...],
+    schedule: tuple[StopTime, ...],
+    day: date | None,
+    tz: ZoneInfo,
 ) -> list[StopTime | None]:
     """The scheduled stop of each update, walking the schedule in visit order.
 
     Updates are sorted by stop sequence (the specification requires it), so an update
-    that only names a stop is matched to that stop's first visit after the previous
-    match. A trip that passes the same stop twice (a loop) gets both visits right.
+    that only names a stop is matched to a visit after the previous match. When a stop
+    is visited more than once (a loop) and the update has a predicted time, the visit
+    scheduled closest to that time wins; this also handles an update that only lists
+    the final terminus. Without a time, the first remaining visit wins. Matching never
+    moves backwards, so one out-of-order update does not shift the ones after it.
     """
     position = {row.stop_sequence: index for index, row in enumerate(schedule)}
     matched: list[StopTime | None] = []
@@ -155,13 +171,39 @@ def _match_schedule(
             index = position.get(update.stop_sequence)
         elif update.stop_id:
             visits = [i for i, row in enumerate(schedule) if row.stop_id == update.stop_id]
-            index = next((i for i in visits if i >= cursor), visits[0] if visits else None)
+            # Out-of-order feeds: with no visit left ahead, prefer the one nearest behind.
+            candidates = [i for i in visits if i >= cursor] or visits[::-1]
+            index = _closest_visit(update, candidates, schedule, day, tz)
         if index is None:
             matched.append(None)
             continue
         matched.append(schedule[index])
-        cursor = index + 1
+        cursor = max(cursor, index + 1)
     return matched
+
+
+def _closest_visit(
+    update: StopTimeUpdate,
+    candidates: list[int],
+    schedule: tuple[StopTime, ...],
+    day: date | None,
+    tz: ZoneInfo,
+) -> int | None:
+    if not candidates:
+        return None
+    event = update.arrival or update.departure
+    if len(candidates) == 1 or day is None or event is None or event.time is None:
+        return candidates[0]
+    predicted = event.time
+
+    def gap(index: int) -> float:
+        row = schedule[index]
+        seconds = row.arrival if row.arrival is not None else row.departure
+        if seconds is None:
+            return float("inf")
+        return abs((predicted - scheduled_datetime(day, seconds, tz)).total_seconds())
+
+    return min(candidates, key=gap)
 
 
 def _stop_delay(
