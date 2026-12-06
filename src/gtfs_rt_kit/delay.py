@@ -95,7 +95,12 @@ def resolve_service_date(update: TripUpdate | VehiclePosition, static: StaticGtf
             return (start - moment).total_seconds()
         return max((moment - end).total_seconds(), 0.0)
 
-    return min((today, today - timedelta(days=1)), key=distance)
+    candidates = [today, today - timedelta(days=1)]
+    static_trip = static.trip(update.trip_id) if update.trip_id else None
+    if static_trip is not None and static.has_calendar:
+        running = [day for day in candidates if static_trip.service_id in static.services_on(day)]
+        candidates = running or candidates
+    return min(candidates, key=distance)
 
 
 def _reference_time(update: TripUpdate | VehiclePosition) -> datetime | None:

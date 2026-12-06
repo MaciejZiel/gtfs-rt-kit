@@ -302,3 +302,14 @@ def test_vehicle_on_loop_trip_uses_visit_closest_in_time(loop_gtfs: StaticGtfs) 
         timestamp=datetime(2026, 10, 12, 9, 21, tzinfo=WARSAW),
     )
     assert estimate_vehicle_delay(vehicle, loop_gtfs) == 60
+
+
+def test_resolve_service_date_skips_days_without_service(gtfs: StaticGtfs) -> None:
+    # Monday noon is closer to the end of Sunday's 24:10 run than to the start of
+    # Monday's, but T15-NIGHT only runs on weekdays, so Monday is the service day.
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="T15-NIGHT"),
+        timestamp=datetime(2026, 10, 12, 12, 0, tzinfo=WARSAW),
+    )
+    assert resolve_service_date(update, gtfs) == DAY
