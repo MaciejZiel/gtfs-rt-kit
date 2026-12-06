@@ -295,9 +295,18 @@ class Feed:
         ``update`` are appended. The result is a ``FULL_DATASET`` feed with the
         update's header timestamp.
 
+        An update with an older header timestamp than this feed (a late or repeated
+        response) is ignored and this feed is returned unchanged.
+
         The GTFS-Realtime specification leaves differential feeds loosely defined;
         this follows the common reading that an entity is replaced as a whole.
         """
+        if (
+            self.header.timestamp is not None
+            and update.header.timestamp is not None
+            and update.header.timestamp < self.header.timestamp
+        ):
+            return self
         if not update.is_differential:
             return update
         replaced = {entity.entity_id for entity in update}

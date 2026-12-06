@@ -47,7 +47,8 @@ current = current.apply(update)  # replaces entities by id, drops deleted ids
 ```
 
 The result is a `FULL_DATASET` feed with the update's timestamp. A full update passed
-to `apply()` simply replaces the old feed.
+to `apply()` simply replaces the old feed, and an update with an older timestamp than
+the current feed (a late or repeated response) is ignored.
 
 ## Useful shortcuts
 

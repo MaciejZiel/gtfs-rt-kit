@@ -142,3 +142,12 @@ def test_apply_full_dataset_replaces_everything() -> None:
     old = Feed(header=FeedHeader("2.0"), vehicles=(VehiclePosition("a"),))
     new = Feed(header=FeedHeader("2.0", timestamp=NOON))
     assert old.apply(new) is new
+
+
+def test_apply_ignores_an_older_update() -> None:
+    current = Feed(header=FeedHeader("2.0", timestamp=NOON), vehicles=(VehiclePosition("a"),))
+    late = Feed(
+        header=FeedHeader("2.0", incrementality="DIFFERENTIAL", timestamp=NOON - timedelta(1)),
+        deleted_entity_ids=("a",),
+    )
+    assert current.apply(late) is current
