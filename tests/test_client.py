@@ -192,3 +192,97 @@ def test_helpful_error_without_httpx() -> None:
         [sys.executable, "-c", code], capture_output=True, text=True, check=True
     )
     assert 'pip install "gtfs-rt-kit[http]"' in result.stdout
+
+
+def test_max_bytes_rejects_large_responses(vehicles_bytes: bytes) -> None:
+    handler, calls = sequence(httpx.Response(200, content=vehicles_bytes))
+    client = sync_client(handler, [], max_bytes=len(vehicles_bytes) - 1)
+    with pytest.raises(FeedFetchError, match="max_bytes") as info:
+        client.fetch(URL)
+    assert info.value.status_code == 200
+    assert len(calls) == 1
+
+
+def test_max_bytes_without_content_length(vehicles_bytes: bytes) -> None:
+    chunks = [vehicles_bytes[:50], vehicles_bytes[50:]]
+    handler, _ = sequence(httpx.Response(200, content=iter(chunks)))
+    client = sync_client(handler, [], max_bytes=60)
+    with pytest.raises(FeedFetchError, match="max_bytes"):
+        client.fetch_bytes(URL)
+
+
+def test_max_bytes_allows_responses_at_the_limit(vehicles_bytes: bytes) -> None:
+    handler, _ = sequence(httpx.Response(200, content=vehicles_bytes))
+    client = sync_client(handler, [], max_bytes=len(vehicles_bytes))
+    assert client.fetch_bytes(URL) == vehicles_bytes
+
+
+def test_max_bytes_must_be_positive() -> None:
+    with pytest.raises(ValueError, match="max_bytes"):
+        GtfsRtClient(max_bytes=0)
+
+
+def test_fetch_if_changed_returns_previous_feed_on_304(
+    vehicles_bytes: bytes, alerts_bytes: bytes
+) -> None:
+    modified = "Mon, 12 Oct 2026 06:06:00 GMT"
+    handler, calls = sequence(
+        httpx.Response(
+            200, content=vehicles_bytes, headers={"ETag": '"v1"', "Last-Modified": modified}
+        ),
+        httpx.Response(304),
+        httpx.Response(200, content=alerts_bytes, headers={"ETag": '"v2"'}),
+    )
+    client = sync_client(handler, [])
+    first = client.fetch_if_changed(URL)
+    assert "If-None-Match" not in calls[0].headers
+    assert client.fetch_if_changed(URL) is first
+    assert calls[1].headers["If-None-Match"] == '"v1"'
+    assert calls[1].headers["If-Modified-Since"] == modified
+    changed = client.fetch_if_changed(URL)
+    assert changed is not first
+    assert len(changed.alerts) == 2
+
+
+def test_plain_fetch_is_not_conditional(vehicles_bytes: bytes) -> None:
+    handler, calls = sequence(
+        httpx.Response(200, content=vehicles_bytes, headers={"ETag": '"v1"'}),
+        httpx.Response(200, content=vehicles_bytes),
+        httpx.Response(304),
+    )
+    client = sync_client(handler, [])
+    client.fetch_if_changed(URL)
+    client.fetch(URL)
+    assert "If-None-Match" not in calls[1].headers
+    # A plain fetch never sends conditions, so a 304 is an error, not a stale feed.
+    with pytest.raises(FeedFetchError, match="HTTP 304"):
+        client.fetch(URL)
+
+
+def test_fetch_if_changed_without_validators_never_sends_conditions(
+    vehicles_bytes: bytes,
+) -> None:
+    handler, calls = sequence(
+        httpx.Response(200, content=vehicles_bytes),
+        httpx.Response(200, content=vehicles_bytes),
+    )
+    client = sync_client(handler, [])
+    client.fetch_if_changed(URL)
+    client.fetch_if_changed(URL)
+    assert "If-None-Match" not in calls[1].headers
+    assert "If-Modified-Since" not in calls[1].headers
+
+
+@pytest.mark.anyio
+async def test_async_fetch_if_changed_and_max_bytes(vehicles_bytes: bytes) -> None:
+    handler, calls = sequence(
+        httpx.Response(200, content=vehicles_bytes, headers={"ETag": '"v1"'}),
+        httpx.Response(304),
+        httpx.Response(200, content=vehicles_bytes + vehicles_bytes),
+    )
+    async with async_client(handler, [], max_bytes=len(vehicles_bytes)) as client:
+        first = await client.fetch_if_changed(URL)
+        assert await client.fetch_if_changed(URL) is first
+        assert calls[1].headers["If-None-Match"] == '"v1"'
+        with pytest.raises(FeedFetchError, match="max_bytes"):
+            await client.fetch_if_changed(URL)

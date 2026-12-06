@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from dataclasses import dataclass
 from types import TracebackType
 
 from .decode import parse_feed
@@ -50,8 +51,91 @@ def _transport_error(url: str, error: httpx.TransportError) -> FeedFetchError:
     return FeedFetchError(f"GET {url} {kind}: {error!r}", url=url)
 
 
+def _check_max_bytes(max_bytes: int | None) -> int | None:
+    if max_bytes is not None and max_bytes < 1:
+        raise ValueError("max_bytes must be a positive number of bytes or None")
+    return max_bytes
+
+
+def _too_large(url: str, max_bytes: int) -> FeedFetchError:
+    return FeedFetchError(
+        f"GET {url} returned more than max_bytes={max_bytes} bytes", url=url, status_code=200
+    )
+
+
+def _check_declared_length(url: str, response: httpx.Response, max_bytes: int | None) -> None:
+    """Fail before downloading when ``Content-Length`` already exceeds the limit."""
+    length = response.headers.get("Content-Length", "")
+    if max_bytes is not None and length.isdigit() and int(length) > max_bytes:
+        raise _too_large(url, max_bytes)
+
+
+@dataclass(frozen=True, slots=True)
+class _Cached:
+    """Validators and decoded feed of the last ``fetch_if_changed`` response for a URL."""
+
+    etag: str | None
+    last_modified: str | None
+    feed: Feed
+
+    @property
+    def headers(self) -> dict[str, str]:
+        headers = {}
+        if self.etag:
+            headers["If-None-Match"] = self.etag
+        if self.last_modified:
+            headers["If-Modified-Since"] = self.last_modified
+        return headers
+
+
+def _remember(url: str, cache: dict[str, _Cached], reply: _Reply) -> Feed:
+    feed = parse_feed(reply.content)
+    etag = reply.headers.get("ETag")
+    last_modified = reply.headers.get("Last-Modified")
+    if etag or last_modified:
+        cache[url] = _Cached(etag, last_modified, feed)
+    else:
+        cache.pop(url, None)
+    return feed
+
+
+@dataclass(frozen=True, slots=True)
+class _Reply:
+    status_code: int
+    headers: httpx.Headers
+    content: bytes
+
+
+def _read_limited(url: str, chunks: Iterator[bytes], max_bytes: int | None) -> bytes:
+    body = bytearray()
+    for chunk in chunks:
+        body += chunk
+        if max_bytes is not None and len(body) > max_bytes:
+            raise _too_large(url, max_bytes)
+    return bytes(body)
+
+
+async def _aread_limited(url: str, chunks: AsyncIterator[bytes], max_bytes: int | None) -> bytes:
+    body = bytearray()
+    async for chunk in chunks:
+        body += chunk
+        if max_bytes is not None and len(body) > max_bytes:
+            raise _too_large(url, max_bytes)
+    return bytes(body)
+
+
 class GtfsRtClient:
     """Blocking client that downloads and decodes GTFS-Realtime feeds.
+
+    Args:
+        timeout: Seconds, or an ``httpx.Timeout``, for each request.
+        retry: How transient failures are retried.
+        headers: Extra request headers, for example an API key.
+        http_client: Your own ``httpx.Client``; it is not closed by :meth:`close`.
+        sleep: Called between retries (replace it in tests).
+        max_bytes: Refuse responses larger than this many bytes with a
+            :class:`~gtfs_rt_kit.errors.FeedFetchError`. ``None`` (the default) means
+            no limit, as in 0.1.0; static GTFS archives can exceed 100 MB.
 
     Example:
         >>> with GtfsRtClient() as client:  # doctest: +SKIP
@@ -66,36 +150,62 @@ class GtfsRtClient:
         headers: Mapping[str, str] | None = None,
         http_client: httpx.Client | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        max_bytes: int | None = None,
     ) -> None:
         self.retry = retry or RetryPolicy()
+        self.max_bytes = _check_max_bytes(max_bytes)
+        self._cache: dict[str, _Cached] = {}
         self._sleep = sleep
         self._owns_client = http_client is None
         self._http = http_client or httpx.Client(
             timeout=timeout, headers=_default_headers(headers), follow_redirects=True
         )
 
-    def fetch_bytes(self, url: str) -> bytes:
-        """Download the raw feed payload, retrying transient failures."""
+    def _get(self, url: str, headers: Mapping[str, str] | None = None) -> _Reply:
+        """GET ``url`` with retries; a 304 is a reply only when ``headers`` are conditional."""
         policy = self.retry
         for attempt in range(1, policy.attempts + 1):
             last = attempt == policy.attempts
             try:
-                response = self._http.get(url)
+                with self._http.stream("GET", url, headers=headers) as response:
+                    if response.is_success:
+                        _check_declared_length(url, response, self.max_bytes)
+                        content = _read_limited(url, response.iter_bytes(), self.max_bytes)
+                        return _Reply(response.status_code, response.headers, content)
+                    if response.status_code == 304 and headers:
+                        return _Reply(304, response.headers, b"")
             except httpx.TransportError as error:
                 if last:
                     raise _transport_error(url, error) from error
                 self._sleep(policy.delay(attempt))
                 continue
-            if response.is_success:
-                return response.content
             if last or not policy.should_retry_status(response.status_code):
                 raise _status_error(url, response)
             self._sleep(policy.delay(attempt, response.headers.get("Retry-After")))
         raise AssertionError("unreachable")  # pragma: no cover
 
+    def fetch_bytes(self, url: str) -> bytes:
+        """Download the raw feed payload, retrying transient failures."""
+        return self._get(url).content
+
     def fetch(self, url: str) -> Feed:
         """Download and decode a feed."""
         return parse_feed(self.fetch_bytes(url))
+
+    def fetch_if_changed(self, url: str) -> Feed:
+        """Download and decode a feed unless it is unchanged since the last call.
+
+        The ``ETag`` and ``Last-Modified`` of the previous response for ``url`` are sent
+        back as ``If-None-Match`` and ``If-Modified-Since``. When the server answers
+        ``304 Not Modified``, the previously returned :class:`Feed` object is returned
+        again, so ``new is old`` tells you nothing changed. Servers that send neither
+        header always get a plain request.
+        """
+        cached = self._cache.get(url)
+        reply = self._get(url, cached.headers if cached else None)
+        if reply.status_code == 304 and cached is not None:
+            return cached.feed
+        return _remember(url, self._cache, reply)
 
     def vehicles(self, url: str) -> tuple[VehiclePosition, ...]:
         """Vehicle positions from the feed at ``url``."""
@@ -142,36 +252,54 @@ class AsyncGtfsRtClient:
         headers: Mapping[str, str] | None = None,
         http_client: httpx.AsyncClient | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        max_bytes: int | None = None,
     ) -> None:
         self.retry = retry or RetryPolicy()
+        self.max_bytes = _check_max_bytes(max_bytes)
+        self._cache: dict[str, _Cached] = {}
         self._sleep = sleep
         self._owns_client = http_client is None
         self._http = http_client or httpx.AsyncClient(
             timeout=timeout, headers=_default_headers(headers), follow_redirects=True
         )
 
-    async def fetch_bytes(self, url: str) -> bytes:
-        """Download the raw feed payload, retrying transient failures."""
+    async def _get(self, url: str, headers: Mapping[str, str] | None = None) -> _Reply:
         policy = self.retry
         for attempt in range(1, policy.attempts + 1):
             last = attempt == policy.attempts
             try:
-                response = await self._http.get(url)
+                async with self._http.stream("GET", url, headers=headers) as response:
+                    if response.is_success:
+                        _check_declared_length(url, response, self.max_bytes)
+                        content = await _aread_limited(url, response.aiter_bytes(), self.max_bytes)
+                        return _Reply(response.status_code, response.headers, content)
+                    if response.status_code == 304 and headers:
+                        return _Reply(304, response.headers, b"")
             except httpx.TransportError as error:
                 if last:
                     raise _transport_error(url, error) from error
                 await self._sleep(policy.delay(attempt))
                 continue
-            if response.is_success:
-                return response.content
             if last or not policy.should_retry_status(response.status_code):
                 raise _status_error(url, response)
             await self._sleep(policy.delay(attempt, response.headers.get("Retry-After")))
         raise AssertionError("unreachable")  # pragma: no cover
 
+    async def fetch_bytes(self, url: str) -> bytes:
+        """Download the raw feed payload, retrying transient failures."""
+        return (await self._get(url)).content
+
     async def fetch(self, url: str) -> Feed:
         """Download and decode a feed."""
         return parse_feed(await self.fetch_bytes(url))
+
+    async def fetch_if_changed(self, url: str) -> Feed:
+        """Asynchronous :meth:`GtfsRtClient.fetch_if_changed`."""
+        cached = self._cache.get(url)
+        reply = await self._get(url, cached.headers if cached else None)
+        if reply.status_code == 304 and cached is not None:
+            return cached.feed
+        return _remember(url, self._cache, reply)
 
     async def vehicles(self, url: str) -> tuple[VehiclePosition, ...]:
         """Vehicle positions from the feed at ``url``."""
