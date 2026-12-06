@@ -252,3 +252,10 @@ def test_trips_for_route_on_a_service_date(static_zip_bytes: bytes) -> None:
     monday = gtfs.trips_for_route("175", service_date=date(2026, 10, 12))
     assert [t.trip_id for t in monday] == ["T175-1"]
     assert gtfs.trips_for_route("nope") == ()
+
+
+def test_trip_ids_limits_parsed_stop_times(static_zip_bytes: bytes) -> None:
+    gtfs = StaticGtfs(static_zip_bytes, trip_ids=["T15-1"])
+    assert [row.stop_id for row in gtfs.stop_times("T15-1")] == ["S1", "S2", "S3"]
+    assert gtfs.stop_times("T175-1") == ()
+    assert "T175-1" in gtfs.trips  # other files are not filtered

@@ -12,7 +12,7 @@ import io
 import zipfile
 from array import array
 from collections import defaultdict
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from functools import cached_property
@@ -202,6 +202,9 @@ class StaticGtfs:
 
     Args:
         source: Path to a ``.zip`` file, the archive's bytes, or a binary file object.
+        trip_ids: Only keep the stop times of these trips. Rows of other trips in
+            ``stop_times.txt`` are skipped while parsing, which saves memory when you
+            only care about a few routes. Other files are not filtered.
 
     Example:
         >>> gtfs = StaticGtfs("warsaw.zip")  # doctest: +SKIP
@@ -209,7 +212,8 @@ class StaticGtfs:
         'tram'
     """
 
-    def __init__(self, source: Source) -> None:
+    def __init__(self, source: Source, *, trip_ids: Iterable[str] | None = None) -> None:
+        self._trip_filter = frozenset(trip_ids) if trip_ids is not None else None
         if isinstance(source, bytes):
             self._source: Path | bytes = source
         elif isinstance(source, (str, PathLike)):
@@ -481,12 +485,15 @@ class StaticGtfs:
         trips: dict[str, tuple[list[str], array[int]]] = {}
         shared_ids: dict[str, str] = {}
         name = "stop_times.txt"
+        keep = self._trip_filter
         records = self._records(
             name, ("trip_id", "stop_sequence", "stop_id", "arrival_time", "departure_time")
         )
         for trip_id, sequence_text, stop_id, arrival, departure in records:
             if not trip_id:
                 raise StaticGtfsError(f"{name}: missing required column 'trip_id'")
+            if keep is not None and trip_id not in keep:
+                continue
             sequence = _int(sequence_text)
             if sequence is None:
                 raise StaticGtfsError(f"{name}: trip {trip_id!r} row has no stop_sequence")
