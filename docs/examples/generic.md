@@ -9,5 +9,5 @@ Many agencies require an API key; pass it with `headers=` (or as a query paramet
 the URL, depending on the provider).
 
 ```python
---8<-- "examples/generic_feed.py"
+--8 < --"examples/generic_feed.py"
 ```

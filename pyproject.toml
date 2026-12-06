@@ -84,7 +84,7 @@ select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF", "PT", "C4", "RET", "TID"]
 [tool.mypy]
 strict = true
 python_version = "3.10"
-files = ["src", "tests", "examples"]
+files = ["src", "tests", "examples", "scripts"]
 
 [tool.pytest.ini_options]
 addopts = "-ra --strict-markers"
