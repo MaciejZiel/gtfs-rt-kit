@@ -176,6 +176,14 @@ def test_bad_zip() -> None:
             "_stop_times",
             "invalid GTFS time",
         ),
+        ({"stop_times.txt": "trip_id,stop_id,stop_sequence\n,S,1\n"}, "_stop_times", "trip_id"),
+        ({"stop_times.txt": "trip_id,stop_id,stop_sequence\nT,,1\n"}, "_stop_times", "stop_id"),
+        (
+            {"stop_times.txt": "trip_id,stop_id,stop_sequence\nT,S,9999999999\n"},
+            "_stop_times",
+            "too large",
+        ),
+        ({"agency.txt": "agency_name,agency_timezone\nA,UTC\n"}, "_stop_times", "no stop_times"),
     ],
 )
 def test_malformed_files(files: dict[str, str], attribute: str, message: str) -> None:
@@ -259,3 +267,9 @@ def test_trip_ids_limits_parsed_stop_times(static_zip_bytes: bytes) -> None:
     assert [row.stop_id for row in gtfs.stop_times("T15-1")] == ["S1", "S2", "S3"]
     assert gtfs.stop_times("T175-1") == ()
     assert "T175-1" in gtfs.trips  # other files are not filtered
+
+
+def test_stop_times_skip_blank_lines_and_missing_columns() -> None:
+    gtfs = StaticGtfs(make_zip({"stop_times.txt": "trip_id,stop_id,stop_sequence\n\nT,S,1\n\n"}))
+    (row,) = gtfs.stop_times("T")
+    assert (row.stop_id, row.arrival, row.departure) == ("S", None, None)
