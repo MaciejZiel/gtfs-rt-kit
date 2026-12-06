@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from collections.abc import Callable, Iterator
+import tracemalloc
+from collections.abc import AsyncIterator, Callable, Iterator
 
 import httpx
 import pytest
@@ -323,3 +324,113 @@ def test_304_after_a_concurrent_call_cleared_the_cache(vehicles_bytes: bytes) ->
     client = GtfsRtClient(http_client=httpx.Client(transport=httpx.MockTransport(handler)))
     first = client.fetch_if_changed(URL)
     assert client.fetch_if_changed(URL) is first
+
+
+def test_max_bytes_stops_a_gzip_bomb_while_decompressing() -> None:
+    import gzip
+
+    bomb = gzip.compress(b"\0" * 50_000_000)  # about 50 KB on the wire
+    handler, calls = sequence(
+        httpx.Response(200, content=iter([bomb]), headers={"Content-Encoding": "gzip"})
+    )
+    client = sync_client(handler, [], max_bytes=1_000_000)
+    tracemalloc.start()
+    try:
+        with pytest.raises(FeedFetchError, match="max_bytes"):
+            client.fetch_bytes(URL)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 10_000_000  # the 50 MB body is never inflated
+    assert calls[0].headers["Accept-Encoding"] == "gzip, deflate"
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate"])
+def test_max_bytes_decodes_compressed_feeds(vehicles_bytes: bytes, encoding: str) -> None:
+    import gzip
+    import zlib
+
+    body = gzip.compress(vehicles_bytes) if encoding == "gzip" else zlib.compress(vehicles_bytes)
+    handler, _ = sequence(
+        httpx.Response(200, content=iter([body]), headers={"Content-Encoding": encoding})
+    )
+    client = sync_client(handler, [], max_bytes=len(vehicles_bytes))
+    assert client.fetch_bytes(URL) == vehicles_bytes
+
+
+def test_max_bytes_rejects_unknown_encodings(vehicles_bytes: bytes) -> None:
+    handler, _ = sequence(
+        httpx.Response(200, content=iter([b"x"]), headers={"Content-Encoding": "br"})
+    )
+    with pytest.raises(FeedFetchError, match="Content-Encoding"):
+        sync_client(handler, [], max_bytes=100).fetch_bytes(URL)
+
+
+async def achunks(data: bytes) -> AsyncIterator[bytes]:
+    """A streamed body for the async mock transport."""
+    yield data
+
+
+@pytest.mark.anyio
+async def test_async_max_bytes_with_gzip(vehicles_bytes: bytes) -> None:
+    import gzip
+
+    handler, _ = sequence(
+        httpx.Response(
+            200,
+            content=achunks(gzip.compress(vehicles_bytes)),
+            headers={"Content-Encoding": "gzip"},
+        ),
+        httpx.Response(
+            200,
+            content=achunks(gzip.compress(b"\0" * 10_000)),
+            headers={"Content-Encoding": "gzip"},
+        ),
+    )
+    async with async_client(handler, [], max_bytes=len(vehicles_bytes)) as client:
+        assert await client.fetch_bytes(URL) == vehicles_bytes
+        with pytest.raises(FeedFetchError, match="max_bytes"):
+            await client.fetch_bytes(URL)
+
+
+def test_max_bytes_accepts_raw_deflate(vehicles_bytes: bytes) -> None:
+    import zlib
+
+    packer = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    body = packer.compress(vehicles_bytes) + packer.flush()
+    handler, _ = sequence(
+        httpx.Response(200, content=iter([body]), headers={"Content-Encoding": "deflate"})
+    )
+    assert sync_client(handler, [], max_bytes=10_000).fetch_bytes(URL) == vehicles_bytes
+
+
+def test_max_bytes_reports_corrupt_compressed_bodies() -> None:
+    handler, _ = sequence(
+        httpx.Response(
+            200, content=iter([b"not gzip at all"]), headers={"Content-Encoding": "gzip"}
+        )
+    )
+    with pytest.raises(FeedFetchError, match="corrupt"):
+        sync_client(handler, [], max_bytes=10_000).fetch_bytes(URL)
+
+
+def test_max_bytes_caps_compressed_padding() -> None:
+    import zlib
+
+    # Empty deflate blocks: the body keeps growing on the wire but inflates to nothing.
+    packer = zlib.compressobj()
+    padding = b"".join(packer.compress(b"") + packer.flush(zlib.Z_SYNC_FLUSH) for _ in range(2000))
+    assert len(padding) > 10_000
+    handler, _ = sequence(
+        httpx.Response(200, content=iter([padding]), headers={"Content-Encoding": "deflate"})
+    )
+    with pytest.raises(FeedFetchError, match="max_bytes"):
+        sync_client(handler, [], max_bytes=100).fetch_bytes(URL)
+
+
+def test_max_bytes_trusts_a_declared_content_length() -> None:
+    handler, _ = sequence(
+        httpx.Response(200, content=iter([b"x"]), headers={"Content-Length": "5000"})
+    )
+    with pytest.raises(FeedFetchError, match="max_bytes"):
+        sync_client(handler, [], max_bytes=100).fetch_bytes(URL)

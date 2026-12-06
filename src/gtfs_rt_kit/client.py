@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import zlib
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from types import TracebackType
@@ -65,13 +66,6 @@ def _too_large(url: str, max_bytes: int, status_code: int) -> FeedFetchError:
     )
 
 
-def _check_declared_length(url: str, response: httpx.Response, max_bytes: int | None) -> None:
-    """Fail before downloading when ``Content-Length`` already exceeds the limit."""
-    length = response.headers.get("Content-Length", "")
-    if max_bytes is not None and length.isdigit() and int(length) > max_bytes:
-        raise _too_large(url, max_bytes, response.status_code)
-
-
 @dataclass(frozen=True, slots=True)
 class _Cached:
     """Validators and decoded feed of the last ``fetch_if_changed`` response for a URL."""
@@ -121,22 +115,116 @@ class _Reply:
     content: bytes
 
 
-def _read_limited(url: str, response: httpx.Response, max_bytes: int | None) -> bytes:
-    body = bytearray()
-    for chunk in response.iter_bytes():
-        body += chunk
-        if max_bytes is not None and len(body) > max_bytes:
-            raise _too_large(url, max_bytes, response.status_code)
-    return bytes(body)
+# With max_bytes set, only these encodings are accepted and the body is inflated here,
+# a slice at a time, so a small compressed response cannot expand past the limit.
+_LIMITED_ACCEPT_ENCODING = "gzip, deflate"
 
 
-async def _aread_limited(url: str, response: httpx.Response, max_bytes: int | None) -> bytes:
-    body = bytearray()
-    async for chunk in response.aiter_bytes():
-        body += chunk
-        if max_bytes is not None and len(body) > max_bytes:
-            raise _too_large(url, max_bytes, response.status_code)
-    return bytes(body)
+class _LimitedBody:
+    """Collects a response body of at most ``max_bytes`` decoded bytes."""
+
+    def __init__(self, url: str, response: httpx.Response, max_bytes: int) -> None:
+        self._url = url
+        self._status = response.status_code
+        self._max = max_bytes
+        # Deflate never shrinks data by more than a few bytes per block, so raw input
+        # far beyond the decoded limit can only be padding (e.g. empty stored blocks).
+        self._raw_left = 2 * max_bytes + 1024
+        self._body = bytearray()
+        encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
+        self._raw_deflate_fallback = encoding == "deflate"
+        self._inflate: zlib._Decompress | None
+        if encoding in {"", "identity"}:
+            self._inflate = None
+            length = response.headers.get("Content-Length", "")
+            if length.isdigit() and int(length) > max_bytes:
+                raise self._too_large()
+        elif encoding in {"gzip", "x-gzip", "deflate"}:
+            # MAX_WBITS | 32 accepts both gzip and zlib headers.
+            self._inflate = zlib.decompressobj(zlib.MAX_WBITS | 32)
+        else:
+            raise FeedFetchError(
+                f"GET {url} used Content-Encoding {encoding!r}, which max_bytes cannot limit",
+                url=url,
+                status_code=self._status,
+            )
+
+    def _too_large(self) -> FeedFetchError:
+        return _too_large(self._url, self._max, self._status)
+
+    def _append(self, data: bytes) -> None:
+        self._body += data
+        if len(self._body) > self._max:
+            raise self._too_large()
+
+    def add(self, chunk: bytes) -> None:
+        self._raw_left -= len(chunk)
+        if self._raw_left < 0:
+            raise self._too_large()
+        if self._inflate is None:
+            self._append(chunk)
+            return
+        data = chunk
+        while data:
+            room = self._max - len(self._body) + 1
+            try:
+                self._append(self._inflate.decompress(data, room))
+            except zlib.error as error:
+                if self._raw_deflate_fallback and not self._body:
+                    # Some servers send raw deflate without the zlib header.
+                    self._raw_deflate_fallback = False
+                    self._inflate = zlib.decompressobj(-zlib.MAX_WBITS)
+                    continue
+                raise FeedFetchError(
+                    f"GET {self._url} sent a corrupt compressed body: {error}",
+                    url=self._url,
+                    status_code=self._status,
+                ) from error
+            self._raw_deflate_fallback = False
+            data = self._inflate.unconsumed_tail
+
+    def finish(self) -> bytes:
+        if self._inflate is not None:
+            self._append(self._inflate.flush())
+        return bytes(self._body)
+
+
+def _loaded_body(url: str, response: httpx.Response, max_bytes: int) -> bytes:
+    """Body of a response that is already in memory (a transport that preloads it)."""
+    if len(response.content) > max_bytes:
+        raise _too_large(url, max_bytes, response.status_code)
+    return response.content
+
+
+def _read_body(url: str, response: httpx.Response, max_bytes: int | None) -> bytes:
+    if max_bytes is None:
+        return response.read()
+    if response.is_stream_consumed:
+        return _loaded_body(url, response, max_bytes)
+    body = _LimitedBody(url, response, max_bytes)
+    for chunk in response.iter_raw():
+        body.add(chunk)
+    return body.finish()
+
+
+async def _aread_body(url: str, response: httpx.Response, max_bytes: int | None) -> bytes:
+    if max_bytes is None:
+        return await response.aread()
+    if response.is_stream_consumed:
+        return _loaded_body(url, response, max_bytes)
+    body = _LimitedBody(url, response, max_bytes)
+    async for chunk in response.aiter_raw():
+        body.add(chunk)
+    return body.finish()
+
+
+def _request_headers(
+    conditional: Mapping[str, str] | None, max_bytes: int | None
+) -> dict[str, str] | None:
+    headers = dict(conditional or {})
+    if max_bytes is not None:
+        headers["Accept-Encoding"] = _LIMITED_ACCEPT_ENCODING
+    return headers or None
 
 
 class GtfsRtClient:
@@ -182,10 +270,10 @@ class GtfsRtClient:
         for attempt in range(1, policy.attempts + 1):
             last = attempt == policy.attempts
             try:
-                with self._http.stream("GET", url, headers=headers) as response:
+                request_headers = _request_headers(headers, self.max_bytes)
+                with self._http.stream("GET", url, headers=request_headers) as response:
                     if response.is_success:
-                        _check_declared_length(url, response, self.max_bytes)
-                        content = _read_limited(url, response, self.max_bytes)
+                        content = _read_body(url, response, self.max_bytes)
                         return _Reply(response.status_code, response.headers, content)
                     if response.status_code == 304 and headers:
                         return _Reply(304, response.headers, b"")
@@ -281,10 +369,10 @@ class AsyncGtfsRtClient:
         for attempt in range(1, policy.attempts + 1):
             last = attempt == policy.attempts
             try:
-                async with self._http.stream("GET", url, headers=headers) as response:
+                request_headers = _request_headers(headers, self.max_bytes)
+                async with self._http.stream("GET", url, headers=request_headers) as response:
                     if response.is_success:
-                        _check_declared_length(url, response, self.max_bytes)
-                        content = await _aread_limited(url, response, self.max_bytes)
+                        content = await _aread_body(url, response, self.max_bytes)
                         return _Reply(response.status_code, response.headers, content)
                     if response.status_code == 304 and headers:
                         return _Reply(304, response.headers, b"")
