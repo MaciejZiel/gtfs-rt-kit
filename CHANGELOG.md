@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `trips_for_route(route_id, service_date=...)` returns only trips that run on that date.
 - `StaticGtfs(source, trip_ids=...)` keeps the stop times of the given trips only.
 - `resolve_service_date()`: the service day of a trip update or vehicle when the feed
-  has no `start_date`.
+  has no `start_date` (yesterday, today or tomorrow, checked against the calendar).
 - `GtfsRtClient.fetch_if_changed()` (and the async version) sends `If-None-Match` and
   `If-Modified-Since` and returns the previous `Feed` on `304 Not Modified`.
 - `max_bytes=` on both clients refuses responses above a size limit. Off by default.
@@ -40,8 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the feed had no `start_date`; `trip_delays()` and `estimate_vehicle_delay()` now use
   `resolve_service_date()`.
 - On loop trips that start and end at the same stop, stop updates matched by `stop_id`
-  all landed on the last visit. They are now matched in visit order, and
-  `estimate_vehicle_delay()` picks the visit closest to the vehicle's timestamp.
+  all landed on the last visit. They are now matched in visit order (closest in time
+  when a stop is visited twice), and `estimate_vehicle_delay()` picks the visit closest
+  to the vehicle's timestamp.
 - The example pages of the documentation showed a broken include instead of the scripts.
 
 ## [0.1.0] - 2026-10-10
