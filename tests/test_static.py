@@ -4,6 +4,7 @@ import io
 import zipfile
 from datetime import date
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -278,3 +279,19 @@ def test_stop_times_skip_blank_lines_and_missing_columns() -> None:
 def test_trip_ids_rejects_a_single_string(static_zip_bytes: bytes) -> None:
     with pytest.raises(TypeError, match="trip_ids"):
         StaticGtfs(static_zip_bytes, trip_ids="T15-1")
+
+
+def test_recent_stop_times_are_reused(static_zip_bytes: bytes) -> None:
+    gtfs = StaticGtfs(static_zip_bytes)
+    rows = gtfs.stop_times("T15-1")
+    assert gtfs.stop_times("T15-1") is rows
+
+
+def test_stop_times_cache_is_bounded(make_fixtures: ModuleType) -> None:
+    gtfs = StaticGtfs(make_fixtures.large_static_gtfs(trips=600, stops_per_trip=2))
+    trip_ids = list(gtfs.trips)
+    first = gtfs.stop_times(trip_ids[0])
+    for trip_id in trip_ids[1:]:
+        gtfs.stop_times(trip_id)
+    assert gtfs.stop_times(trip_ids[0]) is not first  # evicted, rebuilt on demand
+    assert gtfs.stop_times(trip_ids[0]) == first

@@ -11,7 +11,7 @@ import csv
 import io
 import zipfile
 from array import array
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -194,6 +194,9 @@ class CalendarDate:
 _WEEKDAY_COLUMNS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
+_RECENT_TRIPS = 512
+"""How many trips ``StaticGtfs.stop_times`` keeps unpacked."""
+
 Source: TypeAlias = "str | PathLike[str] | bytes | BinaryIO"
 
 
@@ -217,6 +220,7 @@ class StaticGtfs:
             raise TypeError("trip_ids must be a collection of trip ids, not a single string")
         self._trip_filter = frozenset(trip_ids) if trip_ids is not None else None
         self._services_by_day: dict[date, frozenset[str]] = {}
+        self._recent_stop_times: OrderedDict[str, tuple[StopTime, ...]] = OrderedDict()
         if isinstance(source, bytes):
             self._source: Path | bytes = source
         elif isinstance(source, (str, PathLike)):
@@ -531,8 +535,20 @@ class StaticGtfs:
 
         The first call parses ``stop_times.txt`` and indexes it by trip.
         """
+        cached = self._recent_stop_times.get(trip_id)
+        if cached is not None:
+            self._recent_stop_times.move_to_end(trip_id)
+            return cached
         entry = self._stop_times.get(trip_id)
-        return entry.unpack(trip_id) if entry is not None else ()
+        if entry is None:
+            return ()
+        rows = entry.unpack(trip_id)
+        # Keep the last few hundred trips unpacked: matching a feed asks for the same
+        # trips again and again, while unpacking every trip would undo the compact storage.
+        self._recent_stop_times[trip_id] = rows
+        if len(self._recent_stop_times) > _RECENT_TRIPS:
+            self._recent_stop_times.popitem(last=False)
+        return rows
 
     def _records(self, name: str, columns: tuple[str, ...]) -> Iterator[tuple[str, ...]]:
         """Stream selected columns of a CSV file as stripped strings (``""`` if absent).
