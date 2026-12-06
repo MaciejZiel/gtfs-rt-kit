@@ -273,3 +273,8 @@ def test_stop_times_skip_blank_lines_and_missing_columns() -> None:
     gtfs = StaticGtfs(make_zip({"stop_times.txt": "trip_id,stop_id,stop_sequence\n\nT,S,1\n\n"}))
     (row,) = gtfs.stop_times("T")
     assert (row.stop_id, row.arrival, row.departure) == ("S", None, None)
+
+
+def test_trip_ids_rejects_a_single_string(static_zip_bytes: bytes) -> None:
+    with pytest.raises(TypeError, match="trip_ids"):
+        StaticGtfs(static_zip_bytes, trip_ids="T15-1")

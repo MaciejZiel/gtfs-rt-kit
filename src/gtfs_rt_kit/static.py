@@ -213,7 +213,10 @@ class StaticGtfs:
     """
 
     def __init__(self, source: Source, *, trip_ids: Iterable[str] | None = None) -> None:
+        if isinstance(trip_ids, str):
+            raise TypeError("trip_ids must be a collection of trip ids, not a single string")
         self._trip_filter = frozenset(trip_ids) if trip_ids is not None else None
+        self._services_by_day: dict[date, frozenset[str]] = {}
         if isinstance(source, bytes):
             self._source: Path | bytes = source
         elif isinstance(source, (str, PathLike)):
@@ -463,6 +466,9 @@ class StaticGtfs:
         Raises:
             StaticGtfsError: if the archive has neither calendar file.
         """
+        cached = self._services_by_day.get(day)
+        if cached is not None:
+            return cached
         if not self.has_calendar:
             raise StaticGtfsError("GTFS archive has neither calendar.txt nor calendar_dates.txt")
         services = {entry.service_id for entry in self.calendar.values() if entry.runs_on(day)}
@@ -471,7 +477,8 @@ class StaticGtfs:
                 services.add(exception.service_id)
             else:
                 services.discard(exception.service_id)
-        return frozenset(services)
+        result = self._services_by_day[day] = frozenset(services)
+        return result
 
     # -- stop times -------------------------------------------------------------
 
