@@ -13,6 +13,7 @@ from .static import StaticGtfs, StopTime
 __all__ = [
     "StopDelay",
     "estimate_vehicle_delay",
+    "resolve_service_date",
     "scheduled_datetime",
     "service_date_of",
     "trip_delays",
@@ -44,12 +45,67 @@ def scheduled_datetime(service_date: date, seconds: int, tz: ZoneInfo) -> dateti
 
 
 def service_date_of(update: TripUpdate | VehiclePosition, tz: ZoneInfo) -> date | None:
-    """Service date from the trip's ``start_date`` or, failing that, the local timestamp date."""
+    """Service date from the trip's ``start_date`` or, failing that, the local timestamp date.
+
+    The local date is wrong for trips scheduled past midnight (``25:10:00``); prefer
+    :func:`resolve_service_date`, which also looks at the schedule.
+    """
     trip = update.trip
     if trip is not None and trip.start_date:
         return datetime.strptime(trip.start_date, "%Y%m%d").date()
     if update.timestamp is not None:
         return update.timestamp.astimezone(tz).date()
+    return None
+
+
+def resolve_service_date(update: TripUpdate | VehiclePosition, static: StaticGtfs) -> date | None:
+    """Service date of the trip instance that ``update`` describes.
+
+    The trip's ``start_date`` wins when the feed sets it. Otherwise both the local date
+    of the update (``d``) and the day before (``d - 1``) are candidates, because a trip
+    scheduled at ``25:10:00`` runs on the calendar day after its service day. The
+    candidate whose scheduled span (first to last stop) lies closest to the update's
+    time is chosen; on a tie, ``d`` wins.
+
+    The update's time is its ``timestamp`` or, for a trip update without one, the first
+    predicted time among its stop time updates. Returns ``None`` when neither is known.
+    """
+    trip = update.trip
+    if trip is not None and trip.start_date:
+        return datetime.strptime(trip.start_date, "%Y%m%d").date()
+    moment = _reference_time(update)
+    if moment is None:
+        return None
+    tz = static.timezone
+    today = moment.astimezone(tz).date()
+    seconds = [
+        value
+        for row in (static.stop_times(update.trip_id) if update.trip_id else ())
+        for value in (row.arrival, row.departure)
+        if value is not None
+    ]
+    if not seconds:
+        return today
+    first, last = min(seconds), max(seconds)
+
+    def distance(day: date) -> float:
+        start = scheduled_datetime(day, first, tz)
+        end = scheduled_datetime(day, last, tz)
+        if moment < start:
+            return (start - moment).total_seconds()
+        return max((moment - end).total_seconds(), 0.0)
+
+    return min((today, today - timedelta(days=1)), key=distance)
+
+
+def _reference_time(update: TripUpdate | VehiclePosition) -> datetime | None:
+    if update.timestamp is not None:
+        return update.timestamp
+    if isinstance(update, TripUpdate):
+        for stop in update.stop_time_updates:
+            for event in (stop.arrival, stop.departure):
+                if event is not None and event.time is not None:
+                    return event.time
     return None
 
 
@@ -61,9 +117,10 @@ def trip_delays(
     For each stop time update the arrival is used when present, otherwise the
     departure. An explicit ``delay`` in the feed wins over ``time - scheduled``.
     Stops that cannot be matched to the schedule keep the feed's own delay, if any.
+    Without ``service_date``, the date comes from :func:`resolve_service_date`.
     """
     tz = static.timezone
-    day = service_date or service_date_of(update, tz)
+    day = service_date or resolve_service_date(update, static)
     schedule = static.stop_times(update.trip_id) if update.trip_id else ()
     by_sequence = {stop_time.stop_sequence: stop_time for stop_time in schedule}
     by_stop = {stop_time.stop_id: stop_time for stop_time in schedule}
@@ -166,7 +223,7 @@ def estimate_vehicle_delay(
         return None
     seconds = stop_time.arrival if stop_time.arrival is not None else stop_time.departure
     tz = static.timezone
-    day = service_date or service_date_of(vehicle, tz)
+    day = service_date or resolve_service_date(vehicle, static)
     if seconds is None or day is None:
         return None
     return round((vehicle.timestamp - scheduled_datetime(day, seconds, tz)).total_seconds())

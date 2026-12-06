@@ -15,6 +15,7 @@ from gtfs_rt_kit import (
 )
 from gtfs_rt_kit.delay import (
     estimate_vehicle_delay,
+    resolve_service_date,
     scheduled_datetime,
     service_date_of,
     trip_delays,
@@ -178,3 +179,63 @@ def test_estimate_vehicle_delay_edge_cases(gtfs: StaticGtfs) -> None:
         timestamp=moment,
     )
     assert estimate_vehicle_delay(untimed, gtfs, service_date=DAY) is None
+
+
+def test_trip_past_midnight_without_start_date_uses_previous_service_day(
+    gtfs: StaticGtfs,
+) -> None:
+    # T15-NIGHT is scheduled at 24:10 of its service day. The feed omits start_date and
+    # reports at 00:05 local time, so the local date is one day after the service day.
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="T15-NIGHT"),
+        timestamp=datetime(2026, 10, 13, 0, 5, tzinfo=WARSAW),
+        stop_time_updates=(
+            StopTimeUpdate(
+                stop_sequence=1,
+                departure=StopTimeEvent(time=datetime(2026, 10, 13, 0, 12, tzinfo=WARSAW)),
+            ),
+        ),
+    )
+    (only,) = trip_delays(update, gtfs)
+    assert only.scheduled == datetime(2026, 10, 13, 0, 10, tzinfo=WARSAW)
+    assert only.delay == 120
+
+
+def test_vehicle_past_midnight_without_start_date(gtfs: StaticGtfs) -> None:
+    vehicle = VehiclePosition(
+        entity_id="v",
+        trip=TripDescriptor(trip_id="T15-NIGHT"),
+        current_stop_sequence=1,
+        timestamp=datetime(2026, 10, 13, 0, 11, tzinfo=WARSAW),
+    )
+    assert estimate_vehicle_delay(vehicle, gtfs) == 60
+
+
+def test_daytime_trip_without_start_date_keeps_local_date(gtfs: StaticGtfs) -> None:
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="T15-1"),
+        timestamp=datetime(2026, 10, 12, 8, 6, tzinfo=WARSAW),
+        stop_time_updates=(StopTimeUpdate(stop_sequence=3, arrival=StopTimeEvent(delay=30)),),
+    )
+    (only,) = trip_delays(update, gtfs)
+    assert only.scheduled == datetime(2026, 10, 12, 8, 10, tzinfo=WARSAW)
+
+
+def test_resolve_service_date_falls_back_to_predicted_times(gtfs: StaticGtfs) -> None:
+    after_midnight = datetime(2026, 10, 13, 0, 12, tzinfo=WARSAW)
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="T15-NIGHT"),
+        stop_time_updates=(
+            StopTimeUpdate(stop_sequence=1),
+            StopTimeUpdate(stop_sequence=2, arrival=StopTimeEvent(time=after_midnight)),
+        ),
+    )
+    assert resolve_service_date(update, gtfs) == DAY
+    unknown = TripUpdate(
+        entity_id="x", trip=TripDescriptor(trip_id="NOPE"), timestamp=after_midnight
+    )
+    assert resolve_service_date(unknown, gtfs) == date(2026, 10, 13)
+    assert resolve_service_date(TripUpdate("x", TripDescriptor(trip_id="T15-1")), gtfs) is None

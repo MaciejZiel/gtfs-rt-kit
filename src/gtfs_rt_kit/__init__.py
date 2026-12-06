@@ -5,7 +5,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from .decode import load_feed, parse_feed
-from .delay import StopDelay, estimate_vehicle_delay, scheduled_datetime, trip_delays
+from .delay import (
+    StopDelay,
+    estimate_vehicle_delay,
+    resolve_service_date,
+    scheduled_datetime,
+    trip_delays,
+)
 from .errors import FeedDecodeError, FeedFetchError, GtfsRtKitError, StaticGtfsError
 from .matching import MatchedVehicle, filter_by_route, match_vehicle, match_vehicles
 from .models import (
@@ -69,6 +75,7 @@ __all__ = [
     "match_vehicle",
     "match_vehicles",
     "parse_feed",
+    "resolve_service_date",
     "scheduled_datetime",
     "trip_delays",
 ]
