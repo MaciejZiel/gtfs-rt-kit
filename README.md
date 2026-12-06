@@ -8,6 +8,9 @@ and [static GTFS](https://gtfs.org/schedule/) timetables.
 [Documentation](https://maciejziel.github.io/gtfs-rt-kit/) ·
 [PyPI](https://pypi.org/project/gtfs-rt-kit/)
 
+[Reroute](https://github.com/MaciejZiel/Reroute), my live Warsaw transit map, uses it to
+download and decode the vehicle position and alert feeds.
+
 Warsaw's feed is the one I built this against. Its vehicle positions, republished by
 [Mikołaj Kuranowski](https://mkuran.pl/gtfs/), never fill in `route_id`: on
 2026-12-06 that was 302 vehicles out of 302. Each vehicle has a trip id, but turning it
@@ -43,7 +46,7 @@ hides the line somewhere else.
   timeouts, exponential backoff, `Retry-After`, conditional requests with
   `fetch_if_changed()` and an optional response size limit.
 - Reads static GTFS archives lazily, including `calendar.txt` and `calendar_dates.txt`.
-  `stop_times.txt` takes about 30 bytes per row in memory (261 in 0.1.0).
+  `stop_times.txt` takes about 30 bytes per row in memory.
 - Matches vehicles to trips and routes, and compares predictions with the timetable.
   The tests cover trips past midnight, daylight-saving days and feeds without
   `start_date`. Loop lines work when the feed lists stops in order; a lone update

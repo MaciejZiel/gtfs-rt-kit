@@ -64,7 +64,7 @@ Measured with `scripts/measure_stop_times.py` on 201,000 generated rows (6,700 t
 of 30 stops, Warsaw-style ids) on Linux. The memory numbers were the same on Python
 3.14 and 3.15:
 
-| | 0.1.0 | now |
+| | 0.1.0 | current |
 | --- | ---: | ---: |
 | Retained after parsing | 50.1 MiB (261 B/row) | 5.7 MiB (30 B/row) |
 | Peak while parsing | 52.3 MiB (273 B/row) | 11.4 MiB (60 B/row) |

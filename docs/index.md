@@ -2,6 +2,8 @@
 
 A typed Python client and toolkit for [GTFS-Realtime](https://gtfs.org/realtime/) feeds
 and [static GTFS](https://gtfs.org/schedule/) timetables.
+[Reroute](https://github.com/MaciejZiel/Reroute), a live Warsaw transit map, uses it to
+download and decode its vehicle position and alert feeds.
 
 ## The problem it started from
 
