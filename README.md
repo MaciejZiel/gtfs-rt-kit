@@ -45,8 +45,9 @@ hides the line somewhere else.
 - Reads static GTFS archives lazily, including `calendar.txt` and `calendar_dates.txt`.
   `stop_times.txt` takes about 30 bytes per row in memory (261 in 0.1.0).
 - Matches vehicles to trips and routes, and compares predictions with the timetable.
-  Trips past midnight, daylight-saving days, loop lines and feeds without
-  `start_date` are covered by tests.
+  The tests cover trips past midnight, daylight-saving days and feeds without
+  `start_date`. Loop lines work when the feed lists stops in order; a lone update
+  for a stop visited twice is still a guess (see Limitations).
 - Comes with a `gtfs-rt-kit` command for quick looks from the shell.
 
 ## Install
@@ -76,13 +77,20 @@ for vehicle in feed.vehicles[:5]:
 
 Already have the bytes or a file? Use `parse_feed(data)` or `load_feed("vehicles.pb")`.
 
-Poll without downloading an unchanged feed again. The server answers
-`304 Not Modified` and you get the previous object back:
+Poll without downloading an unchanged feed again. When the server answers
+`304 Not Modified`, you get the previous `Feed` object back:
 
 ```python
-feed = client.fetch_if_changed(url)
-if feed is not previous:
-    ...
+import time
+
+with GtfsRtClient() as client:
+    previous = None
+    while True:
+        feed = client.fetch_if_changed("https://mkuran.pl/gtfs/warsaw/vehicles.pb")
+        if feed is not previous:
+            print(len(feed.vehicles), "vehicles at", feed.timestamp)
+            previous = feed
+        time.sleep(5)
 ```
 
 Match vehicles to the timetable and compute delays:
@@ -130,7 +138,8 @@ The ones most likely to matter:
   tomorrow, whichever puts the trip closest in time (after a calendar check). Feeds
   that publish predictions many hours ahead can still land on the wrong day.
 - Static GTFS is parsed into memory on first use, in every process. There is no
-  on-disk cache, and `frequencies.txt` is ignored.
+  on-disk cache, and `frequencies.txt` is ignored, so trips defined by headways get
+  wrong delays and can get the wrong service day.
 - Only the core GTFS-Realtime fields are decoded. Extensions and the experimental
   entities are skipped.
 

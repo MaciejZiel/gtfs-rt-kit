@@ -142,7 +142,9 @@ request every time.
 client = GtfsRtClient(max_bytes=20 * 1024 * 1024)
 ```
 
-A response larger than `max_bytes` raises `FeedFetchError` as soon as its
-`Content-Length` (or the downloaded body, when the header is missing) goes over the
-limit, and is not retried. The default is no limit, because `fetch_bytes()` is also
-used for static archives of 100 MB and more.
+A response larger than `max_bytes` raises `FeedFetchError` and is not retried. The
+limit counts decoded bytes. An uncompressed response fails as soon as its
+`Content-Length` is over the limit. With a limit set, the client asks for gzip or
+deflate only and inflates the body itself, a slice at a time, so a small compressed
+response cannot expand to gigabytes in memory before the check. The default is no
+limit, because `fetch_bytes()` is also used for static archives of 100 MB and more.

@@ -34,10 +34,12 @@ An explicit `delay` in the feed wins; otherwise the delay is `time - scheduled`.
 stops are flagged with `skipped=True`.
 
 Updates that carry a `stop_sequence` are matched by it. Updates with only a `stop_id`
-are matched in visit order, so a loop line that starts and ends at the same stop gets
-its first and last stop right. When the stop is visited twice and the update has a
-predicted time, the visit scheduled closest to it wins, so an update that only lists
-the final terminus is not mistaken for the first stop.
+may be ambiguous on a loop line, where the first and last stop are the same. The
+updates of a trip are matched together: they must follow the schedule order, and
+among the orders that fit, the one with predicted times closest to the schedule wins.
+A loop trip running 15 minutes late therefore keeps its first and last stop apart.
+A single update for a doubly visited stop is still a guess; see
+[Limitations](limitations.md#matching-and-delays).
 
 ### Service date
 

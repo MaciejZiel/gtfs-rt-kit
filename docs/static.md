@@ -57,16 +57,20 @@ neither is present (check `gtfs.has_calendar` first).
 `stop_times.txt` is usually most of an archive. Unlike in 0.1.0, it is not kept as one
 `StopTime` object per row: each trip stores its stop ids (one shared string per
 distinct id) and an `array('i')` of sequence, arrival and departure. `stop_times()`
-builds the `StopTime` tuples when you ask for a trip.
+builds the `StopTime` tuples when you ask for a trip and keeps the last 512 trips
+built, so repeated lookups return the same tuple.
 
 Measured with `scripts/measure_stop_times.py` on 201,000 generated rows (6,700 trips
-of 30 stops, Warsaw-style ids), Python 3.15 on Linux:
+of 30 stops, Warsaw-style ids) on Linux. The memory numbers were the same on Python
+3.14 and 3.15:
 
 | | 0.1.0 | now |
 | --- | ---: | ---: |
 | Retained after parsing | 50.1 MiB (261 B/row) | 5.7 MiB (30 B/row) |
 | Peak while parsing | 52.3 MiB (273 B/row) | 11.4 MiB (60 B/row) |
-| Parse time | 1.50 s | 1.04 s |
+
+Parse time went from 1.50 s to 1.04 s on Python 3.15 on an idle laptop. Under load
+the times vary too much to compare; treat them as a rough indication.
 
 Interning the repeated strings alone would have brought 261 B down to 154 B per row;
 the arrays do the rest. A `pytest -m slow` test fails if retained memory goes back
