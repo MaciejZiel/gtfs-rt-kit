@@ -33,10 +33,28 @@ For each stop time update the arrival is used when present, otherwise the depart
 An explicit `delay` in the feed wins; otherwise the delay is `time - scheduled`. Skipped
 stops are flagged with `skipped=True`.
 
-The service date comes from the trip's `start_date`, falling back to the local date of
-the update's timestamp, or can be passed explicitly with `service_date=`. Scheduled
-times follow the GTFS definition ("noon minus 12 hours"), so trips past midnight and
-days with a daylight-saving change are handled correctly.
+Updates that carry a `stop_sequence` are matched by it. Updates with only a `stop_id`
+may be ambiguous on a loop line, where the first and last stop are the same. The
+updates of a trip are matched together: they must follow the schedule order, and
+among the orders that fit, the one with predicted times closest to the schedule wins.
+A loop trip running 15 minutes late therefore keeps its first and last stop apart.
+A single update for a doubly visited stop is still a guess; see
+[Limitations](limitations.md#matching-and-delays).
+
+### Service date
+
+Scheduled times are relative to a service day, and a night trip at `25:10:00` runs on
+the calendar day after it. The service date is, in order:
+
+1. `service_date=` if you pass it;
+2. the trip's `start_date` from the feed;
+3. otherwise [`resolve_service_date`][gtfs_rt_kit.delay.resolve_service_date] picks
+   between the local date of the update, the day before and the day after: days on
+   which the calendar says the trip does not run are dropped, then the day whose
+   scheduled span is closest to the update's time wins.
+
+Scheduled times follow the GTFS definition ("noon minus 12 hours"), so days with a
+daylight-saving change come out right as well.
 
 ## Delay of a vehicle
 

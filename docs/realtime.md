@@ -24,6 +24,32 @@ exposed by their specification names, for example `"STOPPED_AT"` or `"DETOUR"`.
 
 An invalid payload raises [`FeedDecodeError`][gtfs_rt_kit.errors.FeedDecodeError].
 
+## How old is the data
+
+The header timestamp says when the producer built the feed. A feed that stops
+updating still answers with HTTP 200, so check its age before showing positions:
+
+```python
+feed.age()  # timedelta since the header timestamp, None without one
+feed.is_stale(60)  # older than 60 s (or pass a timedelta)
+```
+
+A feed without a header timestamp counts as stale, since its age is unknown.
+
+## Differential feeds
+
+Almost every producer sends `FULL_DATASET`. If yours sends `DIFFERENTIAL` messages,
+`feed.is_differential` is `True` and the feed only holds changed entities. Apply each
+one to the last full feed:
+
+```python
+current = current.apply(update)  # replaces entities by id, drops deleted ids
+```
+
+The result is a `FULL_DATASET` feed with the update's timestamp. A full update passed
+to `apply()` simply replaces the old feed, and an update with an older timestamp than
+the current feed (a late or repeated response) is ignored.
+
 ## Useful shortcuts
 
 ```python
@@ -85,3 +111,40 @@ asyncio.run(main())
 
 Pass `http_client=` to reuse your own `httpx.Client` / `httpx.AsyncClient` (proxies,
 HTTP/2, custom transports); it is then left open when the GTFS-RT client closes.
+
+## Polling without downloading the same feed twice
+
+Feeds are refreshed every few seconds, but pollers often ask more often than that.
+`fetch_if_changed()` sends the previous response's `ETag` and `Last-Modified` back.
+When the server answers `304 Not Modified`, you get the previous `Feed` object again
+without a download or decode:
+
+```python
+import time
+
+with GtfsRtClient() as client:
+    previous = None
+    while True:
+        feed = client.fetch_if_changed(VEHICLES_URL)
+        if feed is not previous:
+            handle(feed)
+            previous = feed
+        time.sleep(5)
+```
+
+The Warsaw vehicle feed sends both headers. On 2026-12-06 a full response was 28 KB
+and the 304 answer had an empty body. Servers that send neither header get a plain
+request every time.
+
+## Limiting the response size
+
+```python
+client = GtfsRtClient(max_bytes=20 * 1024 * 1024)
+```
+
+A response larger than `max_bytes` raises `FeedFetchError` and is not retried. The
+limit counts decoded bytes. An uncompressed response fails as soon as its
+`Content-Length` is over the limit. With a limit set, the client asks for gzip or
+deflate only and inflates the body itself, a slice at a time, so a small compressed
+response cannot expand to gigabytes in memory before the check. The default is no
+limit, because `fetch_bytes()` is also used for static archives of 100 MB and more.

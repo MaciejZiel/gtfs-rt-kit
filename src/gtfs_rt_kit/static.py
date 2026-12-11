@@ -10,10 +10,13 @@ from __future__ import annotations
 import csv
 import io
 import zipfile
-from collections import defaultdict
-from collections.abc import Iterator, Mapping
+from array import array
+from collections import OrderedDict, defaultdict
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from datetime import date, datetime
 from functools import cached_property
+from itertools import pairwise
 from os import PathLike
 from pathlib import Path
 from typing import BinaryIO, TypeAlias
@@ -23,6 +26,8 @@ from .errors import StaticGtfsError
 
 __all__ = [
     "Agency",
+    "Calendar",
+    "CalendarDate",
     "Route",
     "StaticGtfs",
     "Stop",
@@ -156,6 +161,42 @@ class StopTime:
     departure: int | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class Calendar:
+    """A row of ``calendar.txt``: the weekly pattern of a service within a date range."""
+
+    service_id: str
+    weekdays: tuple[bool, bool, bool, bool, bool, bool, bool]
+    """Whether the service runs on each day of the week, Monday first."""
+    start_date: date
+    end_date: date
+
+    def runs_on(self, day: date) -> bool:
+        """Whether the weekly pattern covers ``day`` (``calendar_dates.txt`` not applied)."""
+        return self.start_date <= day <= self.end_date and self.weekdays[day.weekday()]
+
+
+@dataclass(frozen=True, slots=True)
+class CalendarDate:
+    """A row of ``calendar_dates.txt``: a service added or removed on one date."""
+
+    service_id: str
+    date: date
+    exception_type: int
+    """``1`` when the service is added on ``date``, ``2`` when it is removed."""
+
+    @property
+    def added(self) -> bool:
+        """Whether the service runs on ``date`` (exception type 1)."""
+        return self.exception_type == 1
+
+
+_WEEKDAY_COLUMNS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+_RECENT_TRIPS = 512
+"""How many trips ``StaticGtfs.stop_times`` keeps unpacked."""
+
 Source: TypeAlias = "str | PathLike[str] | bytes | BinaryIO"
 
 
@@ -164,6 +205,9 @@ class StaticGtfs:
 
     Args:
         source: Path to a ``.zip`` file, the archive's bytes, or a binary file object.
+        trip_ids: Only keep the stop times of these trips. Rows of other trips in
+            ``stop_times.txt`` are skipped while parsing, which saves memory when you
+            only care about a few routes. Other files are not filtered.
 
     Example:
         >>> gtfs = StaticGtfs("warsaw.zip")  # doctest: +SKIP
@@ -171,7 +215,12 @@ class StaticGtfs:
         'tram'
     """
 
-    def __init__(self, source: Source) -> None:
+    def __init__(self, source: Source, *, trip_ids: Iterable[str] | None = None) -> None:
+        if isinstance(trip_ids, str):
+            raise TypeError("trip_ids must be a collection of trip ids, not a single string")
+        self._trip_filter = frozenset(trip_ids) if trip_ids is not None else None
+        self._services_by_day: dict[date, frozenset[str]] = {}
+        self._recent_stop_times: OrderedDict[str, tuple[StopTime, ...]] = OrderedDict()
         if isinstance(source, bytes):
             self._source: Path | bytes = source
         elif isinstance(source, (str, PathLike)):
@@ -339,40 +388,219 @@ class StaticGtfs:
         """The trip with ``trip_id``, if any."""
         return self.trips.get(trip_id)
 
-    def trips_for_route(self, route_id: str) -> tuple[Trip, ...]:
-        """All trips of ``route_id``."""
-        return tuple(trip for trip in self.trips.values() if trip.route_id == route_id)
+    @cached_property
+    def _trips_by_route(self) -> Mapping[str, tuple[Trip, ...]]:
+        index: dict[str, list[Trip]] = defaultdict(list)
+        for trip in self.trips.values():
+            index[trip.route_id].append(trip)
+        return {route_id: tuple(trips) for route_id, trips in index.items()}
+
+    def trips_for_route(
+        self, route_id: str, *, service_date: date | None = None
+    ) -> tuple[Trip, ...]:
+        """Trips of ``route_id`` in file order.
+
+        With ``service_date``, only trips whose service runs on that date
+        (see :meth:`services_on`).
+        """
+        trips = self._trips_by_route.get(route_id, ())
+        if service_date is None:
+            return trips
+        services = self.services_on(service_date)
+        return tuple(trip for trip in trips if trip.service_id in services)
+
+    # -- calendar ---------------------------------------------------------------
+
+    @property
+    def has_calendar(self) -> bool:
+        """Whether the archive has ``calendar.txt`` or ``calendar_dates.txt``."""
+        return self.has_file("calendar.txt") or self.has_file("calendar_dates.txt")
+
+    @cached_property
+    def calendar(self) -> Mapping[str, Calendar]:
+        """Rows of ``calendar.txt`` keyed by ``service_id`` (empty if the file is absent)."""
+        if not self.has_file("calendar.txt"):
+            return {}
+        result: dict[str, Calendar] = {}
+        for row in self.rows("calendar.txt"):
+            service_id = _required(row, "service_id", "calendar.txt")
+            mon, tue, wed, thu, fri, sat, sun = (row.get(day) == "1" for day in _WEEKDAY_COLUMNS)
+            result[service_id] = Calendar(
+                service_id=service_id,
+                weekdays=(mon, tue, wed, thu, fri, sat, sun),
+                start_date=_date(row, "start_date", "calendar.txt"),
+                end_date=_date(row, "end_date", "calendar.txt"),
+            )
+        return result
+
+    @cached_property
+    def calendar_dates(self) -> tuple[CalendarDate, ...]:
+        """Rows of ``calendar_dates.txt`` in file order (empty if the file is absent)."""
+        if not self.has_file("calendar_dates.txt"):
+            return ()
+        result: list[CalendarDate] = []
+        for row in self.rows("calendar_dates.txt"):
+            exception_type = _int(row.get("exception_type"))
+            if exception_type not in {1, 2}:
+                raise StaticGtfsError(
+                    f"calendar_dates.txt: invalid exception_type {row.get('exception_type')!r}"
+                )
+            result.append(
+                CalendarDate(
+                    service_id=_required(row, "service_id", "calendar_dates.txt"),
+                    date=_date(row, "date", "calendar_dates.txt"),
+                    exception_type=exception_type,
+                )
+            )
+        return tuple(result)
+
+    @cached_property
+    def _exceptions_by_date(self) -> Mapping[date, tuple[CalendarDate, ...]]:
+        index: dict[date, list[CalendarDate]] = defaultdict(list)
+        for exception in self.calendar_dates:
+            index[exception.date].append(exception)
+        return {day: tuple(rows) for day, rows in index.items()}
+
+    def services_on(self, day: date) -> frozenset[str]:
+        """Ids of the services that run on ``day``.
+
+        The weekly patterns of ``calendar.txt`` apply first, then the additions and
+        removals of ``calendar_dates.txt``.
+
+        Raises:
+            StaticGtfsError: if the archive has neither calendar file.
+        """
+        cached = self._services_by_day.get(day)
+        if cached is not None:
+            return cached
+        if not self.has_calendar:
+            raise StaticGtfsError("GTFS archive has neither calendar.txt nor calendar_dates.txt")
+        services = {entry.service_id for entry in self.calendar.values() if entry.runs_on(day)}
+        for exception in self._exceptions_by_date.get(day, ()):
+            if exception.added:
+                services.add(exception.service_id)
+            else:
+                services.discard(exception.service_id)
+        result = self._services_by_day[day] = frozenset(services)
+        return result
 
     # -- stop times -------------------------------------------------------------
 
     @cached_property
-    def _stop_times(self) -> Mapping[str, tuple[StopTime, ...]]:
-        index: dict[str, list[StopTime]] = defaultdict(list)
-        for row in self.rows("stop_times.txt"):
-            trip_id = _required(row, "trip_id", "stop_times.txt")
-            sequence = _int(row.get("stop_sequence"))
+    def _stop_times(self) -> Mapping[str, _TripStopTimes]:
+        # Stop times are by far the largest file (millions of rows for a big city), so
+        # they are not kept as StopTime objects: each trip stores its stop ids (one
+        # shared string per distinct id) and an int32 array of (sequence, arrival,
+        # departure) triples, with -1 for a missing time. StopTime objects are built
+        # on access by stop_times(). This keeps ~30 B per row instead of ~260 B.
+        trips: dict[str, tuple[list[str], array[int]]] = {}
+        shared_ids: dict[str, str] = {}
+        name = "stop_times.txt"
+        keep = self._trip_filter
+        records = self._records(
+            name, ("trip_id", "stop_sequence", "stop_id", "arrival_time", "departure_time")
+        )
+        for trip_id, sequence_text, stop_id, arrival, departure in records:
+            if not trip_id:
+                raise StaticGtfsError(f"{name}: missing required column 'trip_id'")
+            if keep is not None and trip_id not in keep:
+                continue
+            sequence = _int(sequence_text)
             if sequence is None:
-                raise StaticGtfsError(f"stop_times.txt: trip {trip_id!r} row has no stop_sequence")
-            index[trip_id].append(
-                StopTime(
-                    trip_id=trip_id,
-                    stop_sequence=sequence,
-                    stop_id=_required(row, "stop_id", "stop_times.txt"),
-                    arrival=_time(row.get("arrival_time")),
-                    departure=_time(row.get("departure_time")),
+                raise StaticGtfsError(f"{name}: trip {trip_id!r} row has no stop_sequence")
+            if not stop_id:
+                raise StaticGtfsError(f"{name}: missing required column 'stop_id'")
+            entry = trips.get(trip_id)
+            if entry is None:
+                entry = trips[trip_id] = ([], array("i"))
+            entry[0].append(shared_ids.setdefault(stop_id, stop_id))
+            arrival_seconds = _time(arrival)
+            departure_seconds = _time(departure)
+            try:
+                entry[1].extend(
+                    (
+                        sequence,
+                        -1 if arrival_seconds is None else arrival_seconds,
+                        -1 if departure_seconds is None else departure_seconds,
+                    )
                 )
-            )
-        return {
-            trip_id: tuple(sorted(rows, key=lambda row: row.stop_sequence))
-            for trip_id, rows in index.items()
-        }
+            except OverflowError as error:
+                raise StaticGtfsError(
+                    f"{name}: trip {trip_id!r} has a value too large for stop_sequence or a time"
+                ) from error
+        return {trip_id: _TripStopTimes.build(*entry) for trip_id, entry in trips.items()}
 
     def stop_times(self, trip_id: str) -> tuple[StopTime, ...]:
         """Scheduled stop times of ``trip_id`` ordered by ``stop_sequence``.
 
         The first call parses ``stop_times.txt`` and indexes it by trip.
         """
-        return self._stop_times.get(trip_id, ())
+        cached = self._recent_stop_times.get(trip_id)
+        if cached is not None:
+            self._recent_stop_times.move_to_end(trip_id)
+            return cached
+        entry = self._stop_times.get(trip_id)
+        if entry is None:
+            return ()
+        rows = entry.unpack(trip_id)
+        # Keep the last few hundred trips unpacked: matching a feed asks for the same
+        # trips again and again, while unpacking every trip would undo the compact storage.
+        self._recent_stop_times[trip_id] = rows
+        if len(self._recent_stop_times) > _RECENT_TRIPS:
+            self._recent_stop_times.popitem(last=False)
+        return rows
+
+    def _records(self, name: str, columns: tuple[str, ...]) -> Iterator[tuple[str, ...]]:
+        """Stream selected columns of a CSV file as stripped strings (``""`` if absent).
+
+        A leaner alternative to :meth:`rows` for large files: no dict per row.
+        """
+        if name not in self._names:
+            raise StaticGtfsError(f"GTFS archive has no {name}")
+        with (
+            self._open() as archive,
+            io.TextIOWrapper(archive.open(name), encoding="utf-8-sig", newline="") as text,
+        ):
+            reader = csv.reader(text)
+            header = [column.strip() for column in next(reader, [])]
+            indexes = [header.index(column) if column in header else -1 for column in columns]
+            for row in reader:
+                if not row:
+                    continue
+                size = len(row)
+                yield tuple(row[index].strip() if 0 <= index < size else "" for index in indexes)
+
+
+class _TripStopTimes:
+    """Compact stop times of one trip; see ``StaticGtfs._stop_times``."""
+
+    __slots__ = ("numbers", "stop_ids")
+
+    def __init__(self, stop_ids: tuple[str, ...], numbers: array[int]) -> None:
+        self.stop_ids = stop_ids
+        self.numbers = numbers
+
+    @classmethod
+    def build(cls, stop_ids: list[str], numbers: array[int]) -> _TripStopTimes:
+        sequences = numbers[0::3]
+        if any(a > b for a, b in pairwise(sequences)):
+            order = sorted(range(len(stop_ids)), key=sequences.__getitem__)
+            stop_ids = [stop_ids[i] for i in order]
+            numbers = array("i", (numbers[3 * i + k] for i in order for k in range(3)))
+        return cls(tuple(stop_ids), array("i", numbers))
+
+    def unpack(self, trip_id: str) -> tuple[StopTime, ...]:
+        numbers = self.numbers
+        return tuple(
+            StopTime(
+                trip_id=trip_id,
+                stop_sequence=numbers[3 * i],
+                stop_id=stop_id,
+                arrival=None if numbers[3 * i + 1] < 0 else numbers[3 * i + 1],
+                departure=None if numbers[3 * i + 2] < 0 else numbers[3 * i + 2],
+            )
+            for i, stop_id in enumerate(self.stop_ids)
+        )
 
 
 def _required(row: Mapping[str, str], column: str, filename: str) -> str:
@@ -380,6 +608,14 @@ def _required(row: Mapping[str, str], column: str, filename: str) -> str:
     if not value:
         raise StaticGtfsError(f"{filename}: missing required column {column!r}")
     return value
+
+
+def _date(row: Mapping[str, str], column: str, filename: str) -> date:
+    value = _required(row, column, filename)
+    try:
+        return datetime.strptime(value, "%Y%m%d").date()
+    except ValueError as error:
+        raise StaticGtfsError(f"{filename}: invalid {column} {value!r}") from error
 
 
 def _float(value: str | None) -> float | None:

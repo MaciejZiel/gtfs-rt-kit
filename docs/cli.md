@@ -15,13 +15,31 @@ Every command also accepts `--timeout SECONDS` (default 10) and `--retries N`
 
 ## Examples
 
+Output below comes from the test fixtures in the repository, which are shaped like the
+Warsaw feed: vehicle `V/15/7` has no trip and no `route_id`, only its id.
+
 ```console
-$ gtfs-rt-kit vehicles https://mkuran.pl/gtfs/warsaw/vehicles.pb --warsaw --route N91
-VEHICLE    LINE  TRIP                         LAT       LON       TIMESTAMP
-V/N91/187  N91   2026-10-09:N91:PtS:187:2453  52.28374  20.90525  2026-10-09T23:13:02Z
-V/N91/188  N91   2026-10-09:N91:PtS:188:2515  52.22932  21.00283  2026-10-09T23:13:04Z
-2 vehicle(s), feed time 2026-10-09T23:13:14Z
+$ gtfs-rt-kit vehicles tests/fixtures/vehicle_positions.pb --route 15
+VEHICLE  LINE  TRIP   LAT       LON       TIMESTAMP
+V/15/1   15    T15-1  52.22970  21.01220  2026-10-12T06:05:50Z
+1 vehicle(s), feed time 2026-10-12T06:06:00Z
+
+$ gtfs-rt-kit vehicles tests/fixtures/vehicle_positions.pb --route 15 --warsaw
+VEHICLE  LINE  TRIP   LAT       LON       TIMESTAMP
+V/15/1   15    T15-1  52.22970  21.01220  2026-10-12T06:05:50Z
+V/15/7   15    -      52.23100  21.00500  -
+2 vehicle(s), feed time 2026-10-12T06:06:00Z
+
+$ gtfs-rt-kit trip-updates tests/fixtures/trip_updates.pb --static gtfs.zip
+TRIP       ROUTE  STOPS  DELAY
+T15-1      15     3      +120s
+T175-1     175    0      +300s
+T15-NIGHT  -      2      +120s
+UNKNOWN    -      1      +30s
+4 trip update(s), feed time 2026-10-12T06:06:00Z
 ```
+
+(`gtfs.zip` is `tests/fixtures/static_gtfs/` zipped.)
 
 ```bash
 # JSON for scripts (jq, pandas, ...)

@@ -15,6 +15,7 @@ from gtfs_rt_kit import (
 )
 from gtfs_rt_kit.delay import (
     estimate_vehicle_delay,
+    resolve_service_date,
     scheduled_datetime,
     service_date_of,
     trip_delays,
@@ -103,7 +104,7 @@ def test_match_by_stop_id_and_fallbacks(gtfs: StaticGtfs) -> None:
         ),
     )
     airport, untimed, empty, no_data = trip_delays(update, gtfs, service_date=DAY)
-    assert airport.stop_sequence is None
+    assert airport.stop_sequence == 3  # taken from the matched schedule row
     assert airport.scheduled == datetime(2026, 10, 12, 8, 30, tzinfo=WARSAW)
     assert airport.delay == -30
     assert airport.predicted == datetime(2026, 10, 12, 8, 29, 30, tzinfo=WARSAW)
@@ -178,3 +179,235 @@ def test_estimate_vehicle_delay_edge_cases(gtfs: StaticGtfs) -> None:
         timestamp=moment,
     )
     assert estimate_vehicle_delay(untimed, gtfs, service_date=DAY) is None
+
+
+def test_trip_past_midnight_without_start_date_uses_previous_service_day(
+    gtfs: StaticGtfs,
+) -> None:
+    # T15-NIGHT is scheduled at 24:10 of its service day. The feed omits start_date and
+    # reports at 00:05 local time, so the local date is one day after the service day.
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="T15-NIGHT"),
+        timestamp=datetime(2026, 10, 13, 0, 5, tzinfo=WARSAW),
+        stop_time_updates=(
+            StopTimeUpdate(
+                stop_sequence=1,
+                departure=StopTimeEvent(time=datetime(2026, 10, 13, 0, 12, tzinfo=WARSAW)),
+            ),
+        ),
+    )
+    (only,) = trip_delays(update, gtfs)
+    assert only.scheduled == datetime(2026, 10, 13, 0, 10, tzinfo=WARSAW)
+    assert only.delay == 120
+
+
+def test_vehicle_past_midnight_without_start_date(gtfs: StaticGtfs) -> None:
+    vehicle = VehiclePosition(
+        entity_id="v",
+        trip=TripDescriptor(trip_id="T15-NIGHT"),
+        current_stop_sequence=1,
+        timestamp=datetime(2026, 10, 13, 0, 11, tzinfo=WARSAW),
+    )
+    assert estimate_vehicle_delay(vehicle, gtfs) == 60
+
+
+def test_daytime_trip_without_start_date_keeps_local_date(gtfs: StaticGtfs) -> None:
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="T15-1"),
+        timestamp=datetime(2026, 10, 12, 8, 6, tzinfo=WARSAW),
+        stop_time_updates=(StopTimeUpdate(stop_sequence=3, arrival=StopTimeEvent(delay=30)),),
+    )
+    (only,) = trip_delays(update, gtfs)
+    assert only.scheduled == datetime(2026, 10, 12, 8, 10, tzinfo=WARSAW)
+
+
+def test_resolve_service_date_falls_back_to_predicted_times(gtfs: StaticGtfs) -> None:
+    after_midnight = datetime(2026, 10, 13, 0, 12, tzinfo=WARSAW)
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="T15-NIGHT"),
+        stop_time_updates=(
+            StopTimeUpdate(stop_sequence=1),
+            StopTimeUpdate(stop_sequence=2, arrival=StopTimeEvent(time=after_midnight)),
+        ),
+    )
+    assert resolve_service_date(update, gtfs) == DAY
+    unknown = TripUpdate(
+        entity_id="x", trip=TripDescriptor(trip_id="NOPE"), timestamp=after_midnight
+    )
+    assert resolve_service_date(unknown, gtfs) == date(2026, 10, 13)
+    assert resolve_service_date(TripUpdate("x", TripDescriptor(trip_id="T15-1")), gtfs) is None
+
+
+@pytest.fixture
+def loop_gtfs() -> StaticGtfs:
+    """A circular trip that starts and ends at the same stop (S1 -> S2 -> S1)."""
+    import io
+    import zipfile
+
+    files = {
+        "agency.txt": "agency_name,agency_timezone\nZTM,Europe/Warsaw\n",
+        "trips.txt": "route_id,service_id,trip_id\nL,WD,LOOP\n",
+        "stop_times.txt": (
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+            "LOOP,09:00:00,09:00:00,S1,1\n"
+            "LOOP,09:10:00,09:10:00,S2,2\n"
+            "LOOP,09:20:00,09:20:00,S1,3\n"
+        ),
+    }
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+    return StaticGtfs(buffer.getvalue())
+
+
+def test_loop_trip_matched_by_stop_id_keeps_visit_order(loop_gtfs: StaticGtfs) -> None:
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="LOOP", start_date="20261012"),
+        stop_time_updates=(
+            StopTimeUpdate(stop_id="S1", departure=StopTimeEvent(delay=30)),
+            StopTimeUpdate(stop_id="S2", arrival=StopTimeEvent(delay=60)),
+            StopTimeUpdate(stop_id="S1", arrival=StopTimeEvent(delay=90)),
+        ),
+    )
+    start, middle, end = trip_delays(update, loop_gtfs)
+    assert start.scheduled == datetime(2026, 10, 12, 9, 0, tzinfo=WARSAW)
+    assert middle.scheduled == datetime(2026, 10, 12, 9, 10, tzinfo=WARSAW)
+    assert end.scheduled == datetime(2026, 10, 12, 9, 20, tzinfo=WARSAW)
+
+
+def test_loop_trip_partial_update_starts_after_first_visit(loop_gtfs: StaticGtfs) -> None:
+    # Updates for stops already passed are often dropped; the remaining S1 is the end.
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="LOOP", start_date="20261012"),
+        stop_time_updates=(
+            StopTimeUpdate(stop_sequence=2, arrival=StopTimeEvent(delay=60)),
+            StopTimeUpdate(stop_id="S1", arrival=StopTimeEvent(delay=90)),
+        ),
+    )
+    _, end = trip_delays(update, loop_gtfs)
+    assert end.scheduled == datetime(2026, 10, 12, 9, 20, tzinfo=WARSAW)
+
+
+def test_vehicle_on_loop_trip_uses_visit_closest_in_time(loop_gtfs: StaticGtfs) -> None:
+    vehicle = VehiclePosition(
+        entity_id="v",
+        trip=TripDescriptor(trip_id="LOOP", start_date="20261012"),
+        stop_id="S1",
+        timestamp=datetime(2026, 10, 12, 9, 21, tzinfo=WARSAW),
+    )
+    assert estimate_vehicle_delay(vehicle, loop_gtfs) == 60
+
+
+def test_resolve_service_date_skips_days_without_service(gtfs: StaticGtfs) -> None:
+    # Monday noon is closer to the end of Sunday's 24:10 run than to the start of
+    # Monday's, but T15-NIGHT only runs on weekdays, so Monday is the service day.
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="T15-NIGHT"),
+        timestamp=datetime(2026, 10, 12, 12, 0, tzinfo=WARSAW),
+    )
+    assert resolve_service_date(update, gtfs) == DAY
+
+
+def test_loop_trip_update_with_only_the_final_terminus(loop_gtfs: StaticGtfs) -> None:
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="LOOP", start_date="20261012"),
+        stop_time_updates=(
+            StopTimeUpdate(
+                stop_id="S1",
+                arrival=StopTimeEvent(time=datetime(2026, 10, 12, 9, 22, tzinfo=WARSAW)),
+            ),
+        ),
+    )
+    (end,) = trip_delays(update, loop_gtfs)
+    assert end.scheduled == datetime(2026, 10, 12, 9, 20, tzinfo=WARSAW)
+    assert end.delay == 120
+
+
+def test_out_of_order_update_does_not_disturb_the_others(loop_gtfs: StaticGtfs) -> None:
+    # S2 comes after the second S1 visit, against the required order. The in-order
+    # updates keep their match and S2 is still matched on its own.
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="LOOP", start_date="20261012"),
+        stop_time_updates=(
+            StopTimeUpdate(stop_sequence=2, arrival=StopTimeEvent(delay=0)),
+            StopTimeUpdate(stop_id="S1", arrival=StopTimeEvent(delay=0)),
+            StopTimeUpdate(stop_id="S2", arrival=StopTimeEvent(delay=0)),
+        ),
+    )
+    _, second_s1, late_s2 = trip_delays(update, loop_gtfs)
+    assert second_s1.scheduled == datetime(2026, 10, 12, 9, 20, tzinfo=WARSAW)
+    assert late_s2.scheduled == datetime(2026, 10, 12, 9, 10, tzinfo=WARSAW)
+
+
+def test_late_loop_trip_keeps_both_terminus_visits(loop_gtfs: StaticGtfs) -> None:
+    # 15 minutes late: the first S1 at 09:15 is closer in time to the 09:20 visit, but
+    # the full update list only fits the schedule in order (S1, S2, S1).
+    def at(minute: int) -> StopTimeEvent:
+        return StopTimeEvent(time=datetime(2026, 10, 12, 9, minute, tzinfo=WARSAW))
+
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="LOOP", start_date="20261012"),
+        stop_time_updates=(
+            StopTimeUpdate(stop_id="S1", departure=at(15)),
+            StopTimeUpdate(stop_id="S2", arrival=at(25)),
+            StopTimeUpdate(stop_id="S1", arrival=at(35)),
+        ),
+    )
+    delays = trip_delays(update, loop_gtfs)
+    assert [d.stop_sequence for d in delays] == [1, 2, 3]
+    assert [d.delay for d in delays] == [900, 900, 900]
+
+
+def test_loop_trip_without_predicted_times_matches_in_order(loop_gtfs: StaticGtfs) -> None:
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="LOOP", start_date="20261012"),
+        stop_time_updates=(
+            StopTimeUpdate(stop_id="S1"),
+            StopTimeUpdate(stop_id="S2", arrival=StopTimeEvent(delay=60)),
+            StopTimeUpdate(stop_id="S1", arrival=StopTimeEvent(delay=30)),
+        ),
+    )
+    assert [d.stop_sequence for d in trip_delays(update, loop_gtfs)] == [1, 2, 3]
+
+
+def test_trip_after_midnight_reported_the_evening_before(gtfs: StaticGtfs) -> None:
+    # T15-1 runs at 08:00-08:10; reported at 23:55 the previous evening, it is
+    # tomorrow's run, not this morning's.
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="T15-1"),
+        timestamp=datetime(2026, 10, 12, 23, 55, tzinfo=WARSAW),
+    )
+    assert resolve_service_date(update, gtfs) == date(2026, 10, 13)
+
+
+def test_resolve_service_date_without_trips_file(loop_gtfs: StaticGtfs) -> None:
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("agency.txt", "agency_name,agency_timezone\nZTM,Europe/Warsaw\n")
+        archive.writestr("calendar_dates.txt", "service_id,date,exception_type\nX,20261012,1\n")
+        archive.writestr(
+            "stop_times.txt",
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT,08:00:00,08:00:00,S1,1\n",
+        )
+    static = StaticGtfs(buffer.getvalue())
+    update = TripUpdate(
+        entity_id="x",
+        trip=TripDescriptor(trip_id="T"),
+        timestamp=datetime(2026, 10, 12, 8, 1, tzinfo=WARSAW),
+    )
+    assert resolve_service_date(update, static) == DAY

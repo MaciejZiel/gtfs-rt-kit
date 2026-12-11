@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -45,3 +46,16 @@ def static_zip(tmp_path: Path, static_zip_bytes: bytes) -> Path:
     path = tmp_path / "gtfs.zip"
     path.write_bytes(static_zip_bytes)
     return path
+
+
+@pytest.fixture(scope="session")
+def make_fixtures() -> ModuleType:
+    """The fixture generator module (``tests/fixtures/make_fixtures.py``)."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("make_fixtures", FIXTURES / "make_fixtures.py")
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module

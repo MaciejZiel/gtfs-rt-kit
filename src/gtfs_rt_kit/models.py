@@ -9,8 +9,9 @@ specification names (for example ``"IN_TRANSIT_TO"``).
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
+from typing import TypeVar
 
 __all__ = [
     "Alert",
@@ -259,6 +260,64 @@ class Feed:
         """Timestamp of the feed header."""
         return self.header.timestamp
 
+    @property
+    def is_differential(self) -> bool:
+        """Whether the header says ``DIFFERENTIAL``: only changed entities are included."""
+        return self.header.incrementality == "DIFFERENTIAL"
+
+    def age(self, *, now: datetime | None = None) -> timedelta | None:
+        """Time since the header timestamp, or ``None`` if the feed has no timestamp.
+
+        ``now`` defaults to the current time. A producer with a fast clock can make the
+        age negative.
+        """
+        if self.header.timestamp is None:
+            return None
+        return (now or datetime.now(timezone.utc)) - self.header.timestamp
+
+    def is_stale(self, max_age: timedelta | float, *, now: datetime | None = None) -> bool:
+        """Whether the feed is older than ``max_age`` (a timedelta or seconds).
+
+        A feed without a header timestamp counts as stale, because its age is unknown.
+        """
+        age = self.age(now=now)
+        if age is None:
+            return True
+        limit = max_age if isinstance(max_age, timedelta) else timedelta(seconds=max_age)
+        return age > limit
+
+    def apply(self, update: Feed) -> Feed:
+        """This feed with a newer one applied on top.
+
+        A ``FULL_DATASET`` update replaces everything, so it is returned unchanged. For
+        a ``DIFFERENTIAL`` update, every entity whose id appears in ``update`` (or in
+        its ``deleted_entity_ids``) is dropped from this feed, then the entities of
+        ``update`` are appended. The result is a ``FULL_DATASET`` feed with the
+        update's header timestamp.
+
+        An update with an older header timestamp than this feed (a late or repeated
+        response) is ignored and this feed is returned unchanged.
+
+        The GTFS-Realtime specification leaves differential feeds loosely defined;
+        this follows the common reading that an entity is replaced as a whole.
+        """
+        if (
+            self.header.timestamp is not None
+            and update.header.timestamp is not None
+            and update.header.timestamp < self.header.timestamp
+        ):
+            return self
+        if not update.is_differential:
+            return update
+        replaced = {entity.entity_id for entity in update}
+        replaced.update(update.deleted_entity_ids)
+        return Feed(
+            header=replace(update.header, incrementality="FULL_DATASET"),
+            vehicles=_merge(self.vehicles, update.vehicles, replaced),
+            trip_updates=_merge(self.trip_updates, update.trip_updates, replaced),
+            alerts=_merge(self.alerts, update.alerts, replaced),
+        )
+
     def __len__(self) -> int:
         return len(self.vehicles) + len(self.trip_updates) + len(self.alerts)
 
@@ -281,3 +340,12 @@ class Feed:
     def alerts_for_route(self, route_id: str) -> tuple[Alert, ...]:
         """Alerts that reference ``route_id``."""
         return tuple(alert for alert in self.alerts if alert.affects_route(route_id))
+
+
+_Entity = TypeVar("_Entity", VehiclePosition, TripUpdate, Alert)
+
+
+def _merge(
+    old: tuple[_Entity, ...], new: tuple[_Entity, ...], replaced: set[str]
+) -> tuple[_Entity, ...]:
+    return tuple(item for item in old if item.entity_id not in replaced) + new

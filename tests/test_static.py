@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import io
 import zipfile
+from datetime import date
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -175,6 +177,14 @@ def test_bad_zip() -> None:
             "_stop_times",
             "invalid GTFS time",
         ),
+        ({"stop_times.txt": "trip_id,stop_id,stop_sequence\n,S,1\n"}, "_stop_times", "trip_id"),
+        ({"stop_times.txt": "trip_id,stop_id,stop_sequence\nT,,1\n"}, "_stop_times", "stop_id"),
+        (
+            {"stop_times.txt": "trip_id,stop_id,stop_sequence\nT,S,9999999999\n"},
+            "_stop_times",
+            "too large",
+        ),
+        ({"agency.txt": "agency_name,agency_timezone\nA,UTC\n"}, "_stop_times", "no stop_times"),
     ],
 )
 def test_malformed_files(files: dict[str, str], attribute: str, message: str) -> None:
@@ -191,3 +201,97 @@ def test_lenient_numbers() -> None:
     assert stop.latitude is None
     assert stop.longitude is None
     assert stop.location_type == 0
+
+
+def test_services_on(static_zip_bytes: bytes) -> None:
+    gtfs = StaticGtfs(static_zip_bytes)
+    assert gtfs.services_on(date(2026, 10, 12)) == {"WD"}  # Monday
+    assert gtfs.services_on(date(2026, 10, 17)) == frozenset()  # Saturday
+    # Independence Day: weekday service removed, holiday service added.
+    assert gtfs.services_on(date(2026, 11, 11)) == {"HOL"}
+    assert gtfs.services_on(date(2027, 1, 4)) == frozenset()  # after end_date
+
+
+def test_calendar_rows(static_zip_bytes: bytes) -> None:
+    gtfs = StaticGtfs(static_zip_bytes)
+    weekdays = gtfs.calendar["WD"]
+    assert weekdays.start_date == date(2026, 1, 1)
+    assert weekdays.end_date == date(2026, 12, 31)
+    assert weekdays.runs_on(date(2026, 10, 16))  # Friday
+    assert not weekdays.runs_on(date(2026, 10, 18))  # Sunday
+    removed, added = gtfs.calendar_dates
+    assert (removed.service_id, removed.date, removed.added) == ("WD", date(2026, 11, 11), False)
+    assert added.added
+
+
+def test_services_on_with_calendar_dates_only() -> None:
+    gtfs = StaticGtfs(
+        make_zip({"calendar_dates.txt": "service_id,date,exception_type\nX,20261012,1\n"})
+    )
+    assert gtfs.calendar == {}
+    assert gtfs.services_on(date(2026, 10, 12)) == {"X"}
+    assert gtfs.services_on(date(2026, 10, 13)) == frozenset()
+
+
+def test_services_on_without_calendar_files() -> None:
+    gtfs = StaticGtfs(make_zip({"agency.txt": "agency_name,agency_timezone\nA,UTC\n"}))
+    assert not gtfs.has_calendar
+    with pytest.raises(StaticGtfsError, match=r"calendar\.txt"):
+        gtfs.services_on(date(2026, 10, 12))
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"calendar.txt": "service_id,monday,start_date,end_date\nX,1,2026-01-01,20261231\n"},
+        {"calendar_dates.txt": "service_id,date,exception_type\nX,20261012,3\n"},
+    ],
+)
+def test_malformed_calendar(files: dict[str, str]) -> None:
+    gtfs = StaticGtfs(make_zip(files))
+    with pytest.raises(StaticGtfsError):
+        gtfs.services_on(date(2026, 10, 12))
+
+
+def test_trips_for_route_on_a_service_date(static_zip_bytes: bytes) -> None:
+    gtfs = StaticGtfs(static_zip_bytes)
+    assert [t.trip_id for t in gtfs.trips_for_route("175")] == ["T175-1", "T175-HOL"]
+    holiday = gtfs.trips_for_route("175", service_date=date(2026, 11, 11))
+    assert [t.trip_id for t in holiday] == ["T175-HOL"]
+    monday = gtfs.trips_for_route("175", service_date=date(2026, 10, 12))
+    assert [t.trip_id for t in monday] == ["T175-1"]
+    assert gtfs.trips_for_route("nope") == ()
+
+
+def test_trip_ids_limits_parsed_stop_times(static_zip_bytes: bytes) -> None:
+    gtfs = StaticGtfs(static_zip_bytes, trip_ids=["T15-1"])
+    assert [row.stop_id for row in gtfs.stop_times("T15-1")] == ["S1", "S2", "S3"]
+    assert gtfs.stop_times("T175-1") == ()
+    assert "T175-1" in gtfs.trips  # other files are not filtered
+
+
+def test_stop_times_skip_blank_lines_and_missing_columns() -> None:
+    gtfs = StaticGtfs(make_zip({"stop_times.txt": "trip_id,stop_id,stop_sequence\n\nT,S,1\n\n"}))
+    (row,) = gtfs.stop_times("T")
+    assert (row.stop_id, row.arrival, row.departure) == ("S", None, None)
+
+
+def test_trip_ids_rejects_a_single_string(static_zip_bytes: bytes) -> None:
+    with pytest.raises(TypeError, match="trip_ids"):
+        StaticGtfs(static_zip_bytes, trip_ids="T15-1")
+
+
+def test_recent_stop_times_are_reused(static_zip_bytes: bytes) -> None:
+    gtfs = StaticGtfs(static_zip_bytes)
+    rows = gtfs.stop_times("T15-1")
+    assert gtfs.stop_times("T15-1") is rows
+
+
+def test_stop_times_cache_is_bounded(make_fixtures: ModuleType) -> None:
+    gtfs = StaticGtfs(make_fixtures.large_static_gtfs(trips=600, stops_per_trip=2))
+    trip_ids = list(gtfs.trips)
+    first = gtfs.stop_times(trip_ids[0])
+    for trip_id in trip_ids[1:]:
+        gtfs.stop_times(trip_id)
+    assert gtfs.stop_times(trip_ids[0]) is not first  # evicted, rebuilt on demand
+    assert gtfs.stop_times(trip_ids[0]) == first

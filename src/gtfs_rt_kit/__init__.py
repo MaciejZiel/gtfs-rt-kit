@@ -5,7 +5,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from .decode import load_feed, parse_feed
-from .delay import StopDelay, estimate_vehicle_delay, scheduled_datetime, trip_delays
+from .delay import (
+    StopDelay,
+    estimate_vehicle_delay,
+    resolve_service_date,
+    scheduled_datetime,
+    trip_delays,
+)
 from .errors import FeedDecodeError, FeedFetchError, GtfsRtKitError, StaticGtfsError
 from .matching import MatchedVehicle, filter_by_route, match_vehicle, match_vehicles
 from .models import (
@@ -25,7 +31,7 @@ from .models import (
     VehiclePosition,
 )
 from .retry import RetryPolicy
-from .static import Agency, Route, StaticGtfs, Stop, StopTime, Trip
+from .static import Agency, Calendar, CalendarDate, Route, StaticGtfs, Stop, StopTime, Trip
 
 if TYPE_CHECKING:
     from .client import AsyncGtfsRtClient, GtfsRtClient
@@ -36,6 +42,8 @@ __all__ = [
     "Agency",
     "Alert",
     "AsyncGtfsRtClient",
+    "Calendar",
+    "CalendarDate",
     "EntitySelector",
     "Feed",
     "FeedDecodeError",
@@ -69,6 +77,7 @@ __all__ = [
     "match_vehicle",
     "match_vehicles",
     "parse_feed",
+    "resolve_service_date",
     "scheduled_datetime",
     "trip_delays",
 ]

@@ -8,6 +8,8 @@ consistent with the static GTFS fixture in ``static_gtfs/``. Run with::
 
 from __future__ import annotations
 
+import io
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -133,6 +135,42 @@ def alerts() -> pb.FeedMessage:
     closed.effect = pb.Alert.STOP_MOVED
     closed.active_period.add(start=ts(9, 0))
     return message
+
+
+def large_static_gtfs(trips: int = 6_700, stops_per_trip: int = 30) -> bytes:
+    """A synthetic static GTFS zip with ``trips * stops_per_trip`` stop times.
+
+    The defaults give about 200,000 rows, shaped like the Warsaw feed: long trip ids
+    such as ``2026-10-12:175:TP-A:12:0617`` and numeric stop ids shared between lines.
+    Nothing is written to disk; the archive is built in memory for memory benchmarks.
+    """
+    lines = [str(line) for line in range(100, 100 + max(trips // 60, 1))]
+    trip_rows = ["route_id,service_id,trip_id,trip_headsign"]
+    time_rows = ["trip_id,arrival_time,departure_time,stop_id,stop_sequence"]
+    for number in range(trips):
+        line = lines[number % len(lines)]
+        start = 4 * 3600 + (number * 97) % (20 * 3600)
+        trip_id = f"2026-10-12:{line}:TP-{'AB'[number % 2]}:{number % 40}:{start // 60:04d}"
+        trip_rows.append(f"{line},WD,{trip_id},Pętla {line}")
+        first_stop = (number * 7) % 3_000
+        for sequence in range(stops_per_trip):
+            at = start + sequence * 90
+            clock = f"{at // 3600:02d}:{at // 60 % 60:02d}:{at % 60:02d}"
+            stop_id = f"{100_000 + (first_stop + sequence * 11) % 5_000}"
+            time_rows.append(f"{trip_id},{clock},{clock},{stop_id},{sequence + 1}")
+    files = {
+        "agency.txt": "agency_name,agency_url,agency_timezone\nZTM,https://example.org,"
+        "Europe/Warsaw\n",
+        "routes.txt": "route_id,route_short_name,route_type\n"
+        + "".join(f"{line},{line},3\n" for line in lines),
+        "trips.txt": "\n".join(trip_rows) + "\n",
+        "stop_times.txt": "\n".join(time_rows) + "\n",
+    }
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
 
 
 def main() -> None:

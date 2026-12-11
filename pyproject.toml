@@ -22,13 +22,16 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Scientific/Engineering :: GIS",
   "Topic :: Software Development :: Libraries :: Python Modules",
   "Typing :: Typed",
 ]
 dependencies = [
-    "gtfs-realtime-bindings>=3.0",
-    "protobuf>=7.34",
+    "gtfs-realtime-bindings>=2.1",
+    # protobuf before 5.27 cannot be imported on Python 3.14 (custom tp_new metaclasses).
+    "protobuf>=4.21 ; python_version < '3.14'",
+    "protobuf>=5.27 ; python_version >= '3.14'",
     "tzdata>=2025.2 ; sys_platform == 'win32'",
 ]
 
@@ -84,10 +87,11 @@ select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF", "PT", "C4", "RET", "TID"]
 [tool.mypy]
 strict = true
 python_version = "3.10"
-files = ["src", "tests", "examples"]
+files = ["src", "tests", "examples", "scripts"]
 
 [tool.pytest.ini_options]
-addopts = "-ra --strict-markers"
+addopts = "-ra --strict-markers -m 'not slow'"
+markers = ["slow: memory benchmarks on a generated 200k-row feed (run with -m slow)"]
 testpaths = ["tests"]
 
 [tool.coverage.run]
