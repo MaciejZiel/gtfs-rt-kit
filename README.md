@@ -8,7 +8,7 @@ and [static GTFS](https://gtfs.org/schedule/) timetables.
 [Documentation](https://maciejziel.github.io/gtfs-rt-kit/) ·
 [PyPI](https://pypi.org/project/gtfs-rt-kit/)
 
-[Reroute](https://github.com/MaciejZiel/Reroute), my live Warsaw transit map, uses it to
+[Reroute](https://reroute.maciejzielinski.dev), my live Warsaw transit map, uses it to
 download and decode the vehicle position and alert feeds.
 
 Warsaw's feed is the one I built this against. Its vehicle positions, republished by
