@@ -75,6 +75,8 @@ include = ["src/gtfs_rt_kit", "tests", "examples", "CHANGELOG.md", "README.md", 
 [tool.uv]
 # Only resolve releases that have been public for at least two weeks.
 exclude-newer = "2026-09-26T00:00:00Z"
+# certifi 2026.10.18: security release after the cutoff.
+exclude-newer-package = { certifi = "2026-10-19T00:00:00Z" }
 
 [tool.ruff]
 line-length = 100
